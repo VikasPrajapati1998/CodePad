@@ -17,9 +17,9 @@ const commands: CommandEntry[] = [
 
   { id: 'ai.chat', title: 'AI Chat Assistant...', menu: 'AI', order: 147, when: 'any' },
 
-  // Version history of text tabs (renderer/features/versions.ts); listed under File, next to Reload from Disk.
-  { id: 'versions.save', title: 'Save Version...', menu: 'File', order: 58.5, separatorBefore: true, when: 'text', large: 'off' },
-  { id: 'versions.show', title: 'Version History...', menu: 'File', order: 58.6, when: 'text', large: 'off' },
+  // Version history of text tabs (renderer/features/versions.ts); listed under File > File Tools, after Monitor.
+  { id: 'versions.save', title: 'Save Version...', menu: 'File/File Tools', order: 58.5, separatorBefore: true, when: 'text', large: 'off' },
+  { id: 'versions.show', title: 'Version History...', menu: 'File/File Tools', order: 58.6, when: 'text', large: 'off' },
 
   { id: 'ai.learning.toggle', title: 'Learn From My Usage', menu: 'AI', order: 148, separatorBefore: true, when: 'any', checkedSetting: 'ai.learning' },
   { id: 'ai.learning.manage', title: 'Manage Learned Data...', menu: 'AI', order: 149, when: 'any' },

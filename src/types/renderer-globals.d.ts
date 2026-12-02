@@ -737,14 +737,10 @@ interface CodePadExplorerController {
   refresh(): Promise<void>;
   collapseAll(): void;
   highlightActive(): void;
-  /** The single selected folder, or null. */
-  selectedFolder(): string | null;
   /** Prompts for a name and creates a file in `dir` (default: the selected folder or the root); opens it. */
   newFile(dir?: string): Promise<void>;
   /** With a folder open: prompts for a name; without: native dialog that creates and opens the folder. */
   newFolder(): Promise<void>;
-  /** Re-reads the folder of a file that was just created outside the Explorer (no-op when it is outside the tree). */
-  refreshParentOf(filePath: string): Promise<void>;
 }
 
 interface CodePadExplorerApi {

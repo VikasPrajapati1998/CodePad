@@ -49,11 +49,11 @@ const commands: CommandEntry[] = [
   { id: 'tabs.copyPath', title: 'Copy Current Full File Path', menu: 'Edit/Copy to Clipboard', order: 10, when: 'any' },
   { id: 'tabs.copyName', title: 'Copy Current File Name', menu: 'Edit/Copy to Clipboard', order: 20, when: 'any' },
   { id: 'tabs.copyDir', title: 'Copy Current Directory Path', menu: 'Edit/Copy to Clipboard', order: 30, when: 'any' },
-  { id: 'tabs.reveal', title: 'Reveal in File Explorer', menu: 'File', order: 56, when: 'any' },
+  { id: 'tabs.reveal', title: 'Reveal in File Explorer', menu: 'File/File Tools', order: 56, when: 'any' },
 
   // Files: reload, monitoring, recent files.
-  { id: 'files.reload', title: 'Reload from Disk', menu: 'File', order: 57, when: 'any' },
-  { id: 'files.monitor', title: 'Monitor (tail -f)', menu: 'File', order: 58, when: 'any' },
+  { id: 'files.reload', title: 'Reload from Disk', menu: 'File/File Tools', order: 57, when: 'any' },
+  { id: 'files.monitor', title: 'Monitor (tail -f)', menu: 'File/File Tools', order: 58, when: 'any' },
   { id: 'files.recentMenu', title: 'Open Recent', menu: 'File', order: 52, dynamic: 'recent', palette: false },
   { id: 'files.openRecent', title: 'Open Recent File...', when: 'any' },
   { id: 'files.openAllRecent', title: 'Open All Recent Files', when: 'any' },

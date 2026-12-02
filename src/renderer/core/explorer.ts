@@ -325,13 +325,6 @@
       return node ? [node.path] : [];
     });
 
-    /** The folder that is the single selected entry, or null. */
-    function selectedFolder(): string | null {
-      const paths = selectedPaths();
-      const node = paths.length === 1 ? nodes.get(key(paths[0])) : undefined;
-      return node && node.isDir ? node.path : null;
-    }
-
     /** Where new entries and pastes go: the selected folder, the folder of the selected file, else the root. */
     function defaultTarget(): string | null {
       const paths = selectedPaths();
@@ -876,10 +869,8 @@
       refresh,
       collapseAll,
       highlightActive,
-      selectedFolder,
       newFile,
       newFolder,
-      refreshParentOf: (filePath) => (rootPath && isInside(filePath, rootPath) ? refreshDirs([dirName(filePath)]) : Promise.resolve()),
     };
   }
 

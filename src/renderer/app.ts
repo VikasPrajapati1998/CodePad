@@ -604,7 +604,8 @@
     if (active) {
       active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-    document.title = activeTab ? `${shown(activeTab.name)}${activeTab.dirty ? ' ●' : ''} - CodePad` : 'CodePad';
+    const appTitle = appVersion ? `CodePad ${appVersion}` : 'CodePad';
+    document.title = activeTab ? `${shown(activeTab.name)}${activeTab.dirty ? ' ●' : ''} - ${appTitle}` : appTitle;
     scheduleSessionSave();
     // Whoever changes persist.readOnly (the mode commands, monitoring, summaries) calls tabs.changed(): announce it here.
     const modeChanged: CodePadTab[] = [];
@@ -1853,23 +1854,6 @@
     setStatus('Folder closed.');
   }
 
-  /** File > New File...: a name inside the selected Explorer folder, otherwise the Save As dialog picks the place. */
-  async function newFileAt(): Promise<void> {
-    const folder = explorer.selectedFolder();
-    if (folder) {
-      await explorer.newFile(folder);
-      return;
-    }
-    const tab = addTab({ content: '' });
-    if (await saveTabAs(tab)) {
-      if (tab.path) {
-        await explorer.refreshParentOf(tab.path);
-      }
-    } else {
-      removeTab(tab);
-    }
-  }
-
   /** The open tab follows its file after a rename or move in the Explorer. */
   function repointTab(tab: CodePadTab, newPath: string): void {
     if (isLargeTab(tab)) {
@@ -2141,7 +2125,6 @@
       'file.openAsText': openActiveAsText,
       'file.openFolder': openFolder,
       'folder.close': closeFolder,
-      'file.newFileAt': newFileAt,
       'file.newFolder': () => explorer.newFolder(),
       'explorer.refresh': () => explorer.refresh(),
       'explorer.collapseAll': () => explorer.collapseAll(),

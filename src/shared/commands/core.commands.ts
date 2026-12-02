@@ -1,12 +1,11 @@
 // File, Edit and View commands of the app shell, plus the Window and Help menus. Loaded by the main process
 // (menuBuilder.ts) only; the matching run() handlers are registered by renderer/app.ts.
 const commands: CommandEntry[] = [
-  { id: 'file.new', title: 'New Untitled File', menu: 'File', order: 1, accelerator: 'CmdOrCtrl+N', when: 'any' },
-  { id: 'file.newFileAt', title: 'New File...', menu: 'File', order: 2, when: 'any' },
+  { id: 'file.new', title: 'New File', menu: 'File', order: 1, accelerator: 'CmdOrCtrl+N', when: 'any' },
   { id: 'file.newFolder', title: 'New Folder...', menu: 'File', order: 3, when: 'any' },
   { id: 'window.new', title: 'New Window', menu: 'File', order: 4, accelerator: 'CmdOrCtrl+Shift+N', when: 'any' },
   { id: 'file.open', title: 'Open File...', menu: 'File', order: 5, separatorBefore: true, accelerator: 'CmdOrCtrl+O', when: 'any' },
-  { id: 'file.openAsText', title: 'Open as Text Editor', menu: 'File', order: 6, when: 'any' },
+  { id: 'file.openAsText', title: 'Open as Text Editor', menu: 'File/File Tools', order: 53, when: 'any' },
   { id: 'file.openFolder', title: 'Open Folder...', menu: 'File', order: 7, accelerator: 'CmdOrCtrl+Shift+O', when: 'any' },
   { id: 'folder.close', title: 'Close Folder', menu: 'File', order: 8, when: 'any' },
   { id: 'file.save', title: 'Save', menu: 'File', order: 9, separatorBefore: true, accelerator: 'CmdOrCtrl+S', when: 'any' },
