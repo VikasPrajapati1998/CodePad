@@ -76,10 +76,15 @@ const api: CodePadApi = {
     trash: invoke('files:trash'),
     move: invoke('files:move'),
     mkdir: invoke('files:mkdir'),
+    newFile: invoke('files:newFile'),
+    copy: invoke('files:copy'),
+    moveEntries: invoke('files:moveEntries'),
   },
+  closeFolder: invoke('folder:close'),
+  newFolderDialog: invoke('dialog:newFolder'),
   spell: { check: invoke('spell:check'), addWord: invoke('spell:addWord') },
   grammar: { check: invoke('grammar:check') },
-  settings: { get: invoke('settings:get'), patch: invoke('settings:set') },
+  settings: { get: invoke('settings:get'), patch: invoke('settings:set'), onChanged: subscribe('settings:changed') },
   commands: { table: invoke('commands:table') },
   recent: {
     list: invoke('recent:list'),
@@ -97,6 +102,8 @@ const api: CodePadApi = {
   window: {
     setFullScreen: invoke('window:setFullScreen'),
     setAlwaysOnTop: invoke('window:setAlwaysOnTop'),
+    newWindow: invoke('window:new'),
+    info: invoke('window:info'),
   },
   ai: {
     status: invoke('ai:getStatus'),

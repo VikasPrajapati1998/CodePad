@@ -7,19 +7,19 @@ All application code is TypeScript (strict, no `any`) under `src/` and is compil
 ```text
 CodePad/
 ├── package.json        # Scripts, dependencies, electron-builder packaging config (build.files lists every shipped file)
-├── main.js             # Electron main process: window, sender-checked IPC, command-line args, navigation/permission lockdown, close flow; wires the modules below
-├── fileAccess.js       # Main-side file layer: path allow-list (user-approved files/root), UNC/ADS/reserved-name/symlink checks, capped reads, atomic writes, stat, hash, folder listing that omits directory links/junctions, same-file check for tab dedupe
+├── main.js             # Electron main process: window registry (many windows, one process; per-window allow-list, watcher, close flow), sender-checked IPC that hands handlers the calling window, command line / second instance (`codepad .`), window bounds, navigation/permission lockdown; wires the modules below
+├── fileAccess.js       # Main-side file layer: per-window path allow-list (`createAccessScope`: user-approved files/root), UNC/ADS/reserved-name/symlink checks, capped reads, atomic writes, stat, hash, folder listing that omits directory links/junctions, same-file check for tab dedupe
 ├── textCodec.js        # Encoding layer (iconv-lite): detect (BOM, UTF-16 NUL pattern, strict UTF-8, fallback), decode, encode, checkEncodable; also used by the search worker
-├── sessionStore.js     # Session persistence: HMAC-signed userData/session.json and named sessions in userData/sessions/<id>.json; re-approves saved paths only when the signature is valid
+├── sessionStore.js     # Session persistence: HMAC-signed userData/session.json and named sessions in userData/sessions/<id>.json; re-approves saved paths (in the calling window's scope) only when the signature is valid
 ├── settingsStore.js    # userData/settings.json: loads, validates against the shared schema, applies validated patches, notifies main to rebuild the menu
-├── userStore.js        # Atomic JSON files in userData (mode 0o600, size caps): generic read/write, recent files list (signed), macros (step grammar validated)
+├── userStore.js        # Atomic JSON files in userData (mode 0o600, size caps): generic read/write, recent files list (signed), macros (step grammar validated), window state (bounds + maximized)
 ├── integrity.js        # HMAC-SHA256 sign/verify with a random key in userData/store.key (wrapped by safeStorage when available)
 ├── menuBuilder.js      # Loads the static command tables, applies keybinding overrides, builds the native menu (checkbox settings, recent files submenu, roles)
-├── findInFiles.js      # Find in Files driver: validates options, runs findInFilesWorker.js in a worker thread, watchdog, cancel
+├── findInFiles.js      # Find in Files driver: validates options, runs findInFilesWorker.js in a worker thread (one search per window), watchdog, cancel
 ├── findInFilesWorker.js# Worker thread that walks the opened folder (never follows symlinks) and matches with shared/searchCore.js
 ├── largeFile.js        # Large-file sessions (main): opaque handles, window reads, line index, edit overlay, find/count, streaming save; never loads the whole file
 ├── largeFileWorker.js  # Worker thread of a large file: background index scan, find, count
-├── fileWatcher.js      # Per-directory fs.watch manager for "changed on disk" (debounced, allow-listed, ref-counted)
+├── fileWatcher.js      # Per-directory fs.watch manager for "changed on disk" (debounced, allow-listed, ref-counted); one instance per window
 ├── preload.js          # contextBridge API (window.codepad, incl. window.codepad.ai) exposed to the sandboxed renderer
 ├── preloadInstall.js   # Preload of the model-install window only (progress in, cancel out)
 ├── aiIpc.js            # AI composition root: registers the ai:* channels, wires downloader, engine, summary cache; loaded defensively by main.js (stub handlers if missing)
@@ -30,7 +30,9 @@ CodePad/
 ├── grammarOnline.js    # Online grammar service (main): native consent once per session, calls providers/languagetool.js; `grammar:check` channel
 ├── dictionaries/       # en.txt (SCOWL word list, most common first) + LICENSE-SCOWL.txt, copied to dist/ by the build
 ├── chat.js             # Chat assistant job: prompt/excerpt/answer cleaning for the active summary model (never logged)
-├── chatFiles.js        # files:create / files:rename / files:trash inside the approved folder; native Yes/No before trashing
+├── chatFiles.js        # files:create / newFile / mkdir / rename (files and folders) / trash (files and folders) inside the approved folder; native Yes/No before trashing; exports the shared helpers
+├── fileTransfer.js     # files:copy / files:moveEntries: recursive copy and move of files/folders into a folder inside the approved folder (no links followed, " copy" names, no overwrite, caps), one result per source
+├── fileNames.js        # Pure name rules, " copy" name generator and inside-itself check (unit-tested)
 ├── rewriter.js         # Pure grammar/restructure pipeline: chunking, strict prompts, output cleaning, content-preservation check with fallback to the original chunk
 ├── modelRegistry.js    # Signed userData/models.json: model entries, enable/active/consent, runtime(id) for main only
 ├── secretStore.js      # API keys encrypted with safeStorage in userData/secrets.json (write-only from the renderer, env-var fallback)
@@ -44,14 +46,16 @@ CodePad/
 ├── aiLearning.js       # Opt-in personal learning: signed userData/ai-learning.json, phrase recall, suppression, prompt hints, summary format preference
 ├── NOTICE              # Shipped third-party notices (model, engine, dependencies)
 ├── build/
-│   ├── installer.nsh           # NSIS hooks: internet probe before install, CodePad.exe --install-model, model removal on uninstall
+│   ├── installer.nsh           # NSIS hooks: internet probe before install, CodePad.exe --install-model, Open With keys, per-user PATH entry for bin\, model removal on uninstall
+│   ├── bin/codepad.cmd         # Windows `codepad` launcher (shipped as <install dir>\bin\codepad.cmd, starts CodePad detached)
+│   ├── bin/codepad             # macOS/Linux `codepad` launcher (Contents/Resources/bin or <install dir>/bin; nohup, detached)
 │   ├── entitlements.mac.plist  # macOS hardened-runtime entitlements for the AI engine
 │   └── linux/deb-preinst.sh    # .deb pre-install internet check
 ├── assets/
 │   └── icon.png        # App icon (1024x1024); window icon and electron-builder source for .ico/.icns/Linux icons
 ├── tests/              # node:test suites (`npm test` builds, then runs dist/tests/**/*.test.js); excluded from the installers
 ├── scripts/
-│   └── afterPack.js    # electron-builder hook: asserts the packaged AI engine files, flips Electron fuses (RunAsNode, NODE_OPTIONS, --inspect off)
+│   └── afterPack.js    # electron-builder hook: asserts the packaged AI engine files and the codepad launcher (chmod 755), flips Electron fuses (RunAsNode, NODE_OPTIONS, --inspect off)
 ├── shared/             # UMD files loaded by main (require) and by the renderer (script tag)
 │   ├── settingsSchema.js   # Settings keys, types, ranges, defaults and the Monaco option each maps to; validate/sanitize
 │   ├── suggestText.js      # Pure UMD (main + renderer): ghost-text context extraction (header, enclosing scope, paragraph, suffix) and deterministic sentence/statement-complete trimming
@@ -65,7 +69,7 @@ CodePad/
 │   ├── markdown.js         # Pure UMD `CodePadMarkdown`: bounded Markdown parser to a node tree (no HTML), safe link filter; used by the Read Mode preview
 │   ├── searchCore.js       # Pure search/replace engine (extended mode, whole word, regex) shared by Find in Files and tab search
 │   └── commands/           # Static command tables: id, title, menu path, order, accelerator, when. Main builds the menu from them
-│       ├── core.commands.js    # File/Edit/View items of the shell, Window and Help roles
+│       ├── core.commands.js    # File/Edit/View items of the shell (New Untitled File `file.new`, New File... `file.newFileAt`, New Folder `file.newFolder`, Close Folder `folder.close`, New Window, palette-only `explorer.refresh`/`explorer.collapseAll`), Window and Help roles
 │       ├── search.commands.js  # Search menu: Find in Files, results, bookmarks, marks, go to offset
 │       ├── text.commands.js    # Edit/Tools: line ops, sorts, case, blanks, date/time, column editor, converters, hashes, clipboard history
 │       ├── view.commands.js    # View/Encoding: symbols, themes, zen, summary, outline, panels, encodings, settings
@@ -83,6 +87,7 @@ CodePad/
 │   │   ├── versions.js     # window.CodePadVersions: in-memory per-tab version snapshots (max 30), taken before every AI apply
 │   │   ├── ui.js           # window.CodePadUI: modal, prompt, confirm, pick, contextMenu, output
 │   │   ├── panels.js       # window.CodePadPanels: left sidebar tab strip + bottom panel host, resizers, badges
+│   │   ├── explorer.js     # window.CodePadExplorer: the Explorer tree (lazy rows, multi-select, context menu, F2/Delete/Ctrl+X/C/V, drag and drop move/copy, toolbar, empty state); file changes via `api.files.*`, folders re-read after each operation, tabs follow renamed/moved files through app.js callbacks
 │   │   ├── features.js     # window.CodePadFeatures: register/initAll for the feature modules
 │   │   └── core.css        # Styles for modals, pick lists, context menus, buttons
 │   ├── editors/
@@ -123,7 +128,7 @@ A text tab over 20 MB is a large tab (`tab.large`, model = the current window, `
 
 ## Commands and menu
 
-Command tables in `shared/commands/*.commands.js` -> `menuBuilder.js` (main) builds the native menu and applies `keybindings` overrides -> a click sends `command {id}` -> `app.js` calls `CodePadCommands.execute(id)` -> the `run(ctx)` registered by `app.js` or a feature module. `commands:table` returns the table with effective accelerators for the palette and shortcut mapper. The menu is rebuilt when settings or the recent-files list change.
+Command tables in `shared/commands/*.commands.js` -> `menuBuilder.js` (main) builds the native menu and applies `keybindings` overrides -> a click sends `command {id}` to the focused window -> `app.js` calls `CodePadCommands.execute(id)` -> the `run(ctx)` registered by `app.js` or a feature module. `commands:table` returns the table with effective accelerators for the palette and shortcut mapper. The menu is rebuilt when settings or the recent-files list change.
 
 ## Feature context
 
@@ -131,15 +136,15 @@ Command tables in `shared/commands/*.commands.js` -> `menuBuilder.js` (main) bui
 
 ## IPC overview
 
-File access only via `handle()`-guarded IPC in `main.js` (sender check), delegating to `fileAccess.js`: `fs:read/write/readBinary/writeBinary/readDir/stat/isSameFile/hash`, `fs:dropped` (one-way, from the preload's trusted drop event; main approves and opens), `shell:reveal`, `dialog:*`, `encoding:list/check`, `settings:get/set`, `commands:table`, `recent:*`, `macros:*`, `session:*`, `sessions:*`, `search:start/cancel`, `watch:add/remove`, `window:*`, `app:info`, `ai:*` (registered by aiIpc.js: getStatus, model:download/pause/resume/cancel/delete/checkConnection, suggest, suggest:cancel, summarize, summarize:cancel, summaryCache:clear). Events to the renderer: `command`, `open-paths`, `search:event`, `watch:event`, `ai:event`, `request-close`. The renderer calls `ready()` after session restore so command-line files open last.
+File access only via `handle()`-guarded IPC in `main.js` (sender check: the main frame of a registered window; typed handlers are `(target: AppWindow, ...args)` and use `target.access`, the window's `AccessScope`), delegating to `fileAccess.js`: `fs:read/write/readBinary/writeBinary/readDir/stat/isSameFile/hash`, `fs:dropped` (one-way, from the preload's trusted drop event; main approves and opens), `shell:reveal`, `dialog:*` (openFiles, openFolder, saveAs, confirmClose, newFolder), `files:*` (create, newFile, mkdir, rename, trash, move, copy, moveEntries: Explorer file management, folder-scoped, see `chatFiles.js`/`fileTransfer.js`), `folder:close` (forgets the opened folder, keeps open tabs' files approved, cancels Find in Files), `encoding:list/check`, `settings:get/set`, `commands:table`, `recent:*`, `macros:*`, `session:*`, `sessions:*`, `search:start/cancel`, `watch:add/remove`, `window:*` (incl. `window:new`, `window:info`), `app:info`, `ai:*` (registered by aiIpc.js: getStatus, model:download/pause/resume/cancel/delete/checkConnection, suggest, suggest:cancel, summarize, summarize:cancel, summaryCache:clear). Events to the renderer (each to one window unless noted): `command` (focused window), `open-paths` (approved files and an optional approved `folder`), `search:event`, `watch:event`, `large:event`, `ai:event` (model/engine/models/pull broadcast, job events to the job's window), `settings:changed` (broadcast), `request-close`. The renderer calls `ready()` after session restore so command-line files open last.
 
 ## Data in userData
 
-`settings.json`, `recent.json` (signed), `macros.json`, `session.json` (signed), `sessions/<id>.json` (signed), `store.key` (HMAC key), `summary-cache.json` (summary text only), `models.json` (signed model list), `secrets.json` (encrypted API keys), `models/` (AI model, `model.json`, `.part`, `download.lock`). Delete a file to reset it.
+`settings.json`, `recent.json` (signed), `macros.json`, `window-state.json` (last closed window's bounds), `session.json` (signed, the primary window only), `sessions/<id>.json` (signed), `store.key` (HMAC key), `summary-cache.json` (summary text only), `models.json` (signed model list), `secrets.json` (encrypted API keys), `models/` (AI model, `model.json`, `.part`, `download.lock`). Delete a file to reset it.
 
 ## Flow notes
 
-Window close is intercepted: main sends `request-close`, the renderer saves the session snapshot (`session:save`) and calls `approveClose`; it only falls back to per-tab "Save changes?" prompts if the snapshot cannot be written. On startup the renderer loads settings, builds Monaco and ctx, initializes the features, then calls `session:load` and rebuilds the tabs. `renderer/app.js` also holds the content-based language sniffer (`CONTENT_RULES`).
+Windows: one process (single-instance lock) holds any number of windows in a registry keyed by webContents id (`AppWindow`: BrowserWindow, its `AccessScope`, file watcher, close-flow flags, pending opens, `ownsSession`). Large files, Find in Files and AI jobs are owned by that id; nothing approved in one window is reachable from another. File > New Window (`window.new`, `window:new`) opens an empty window; `codepad <folder>` from another launch opens a new window with that folder, files open in the focused window (`second-instance`, confirmed natively). Only the first window restores and writes `session.json` (`window:info` tells the renderer); when it closes, the file keeps its state and no other window writes it. Window close is intercepted per window: main sends `request-close`; the session window saves the snapshot (`session:save`) and calls `approveClose`, falling back to per-tab "Save changes?" prompts if the snapshot cannot be written; other windows ask about every unsaved tab. The last window to close stores its bounds in `window-state.json`; new windows cascade from the focused one. The minimum window size is 150x50 (the shell CSS clips instead of overflowing). On startup the renderer loads settings, builds Monaco and ctx, initializes the features, then calls `session:load` and rebuilds the tabs. `renderer/app.js` also holds the content-based language sniffer (`CONTENT_RULES`).
 
 ## Modes
 

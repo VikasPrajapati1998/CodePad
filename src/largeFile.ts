@@ -80,10 +80,11 @@ const DEFAULT_LIMITS: LargeLimits = {
 
 /** What main.ts (or a test) injects. */
 export interface LargeFilesDeps {
-  /** fileAccess.resolveAllowed: rejects a path the user never granted. */
-  resolveAllowed(p: string): Promise<string>;
+  /** The owner window's `AccessScope.resolveAllowed`: rejects a path that window was never granted. */
+  resolveAllowed(owner: number, p: string): Promise<string>;
   isSameFile(a: string, b: string): Promise<boolean>;
-  send(event: CpLargeEvent): void;
+  /** Sends an event to the owner window only. */
+  send(owner: number, event: CpLargeEvent): void;
   fallbackEncoding(): string;
   limits?: Partial<LargeLimits>;
 }
@@ -833,7 +834,7 @@ export class LargeFiles {
   }
 
   private send(session: Session, event: DistributiveOmit<CpLargeEvent, 'handle'>): void {
-    this.deps.send({ handle: session.handle, ...event } as CpLargeEvent);
+    this.deps.send(session.owner, { handle: session.handle, ...event } as CpLargeEvent);
   }
 
   // ----- index information -----
@@ -1216,7 +1217,7 @@ export class LargeFiles {
     }
     let real: string;
     try {
-      real = await this.deps.resolveAllowed(p);
+      real = await this.deps.resolveAllowed(owner, p);
     } catch (error) {
       const failure = toFailure(error);
       return failure.code === 'EIO' ? fail('EACCES', 'Access to this path has not been granted.') : failure;
@@ -1920,7 +1921,7 @@ export class LargeFiles {
     let rebind = false;
     if (targetPath !== null) {
       try {
-        const resolved = await this.deps.resolveAllowed(targetPath);
+        const resolved = await this.deps.resolveAllowed(owner, targetPath);
         rebind = !(await this.deps.isSameFile(resolved, session.real));
         target = rebind ? resolved : session.real;
       } catch (error) {

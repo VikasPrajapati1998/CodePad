@@ -36,7 +36,6 @@
   min-height: 260px;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
-  resize: both;
   overflow: hidden;
   background: var(--bg-side);
   color: var(--fg);
@@ -46,6 +45,20 @@
   font-size: 13px;
 }
 .cp-chat-popup[hidden] { display: none; }
+
+/* Resize handles: thin strips on the edges, larger squares on the corners (corners win where they overlap). */
+.cp-chat-resize { position: absolute; z-index: 2; touch-action: none; }
+.cp-chat-resize-n, .cp-chat-resize-s { left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.cp-chat-resize-e, .cp-chat-resize-w { top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.cp-chat-resize-n { top: 0; }
+.cp-chat-resize-s { bottom: 0; }
+.cp-chat-resize-e { right: 0; }
+.cp-chat-resize-w { left: 0; }
+.cp-chat-resize-ne, .cp-chat-resize-nw, .cp-chat-resize-se, .cp-chat-resize-sw { width: 10px; height: 10px; z-index: 3; }
+.cp-chat-resize-ne { top: 0; right: 0; cursor: nesw-resize; }
+.cp-chat-resize-sw { bottom: 0; left: 0; cursor: nesw-resize; }
+.cp-chat-resize-nw { top: 0; left: 0; cursor: nwse-resize; }
+.cp-chat-resize-se { bottom: 0; right: 0; cursor: nwse-resize; }
 
 .cp-chat-header {
   display: flex;

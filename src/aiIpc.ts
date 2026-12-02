@@ -2,7 +2,8 @@
  * Composition root of the AI on the main side. Creates the model manager, the engine supervisor, the model
  * registry (selectable models, signed models.json) with the secret store, and the summary cache; registers every
  * ai:* IPC handler (validated, main-frame only through the handle() helper of main.ts) and streams
- * model/engine/summary/models/pull events to the renderer on the ai:event channel.
+ * events on the ai:event channel: model/engine/models/pull events to every window, the events of a text job
+ * (summary/rewrite/chat) only to the window that started it, which alone may cancel or answer that job.
  * Suggestions ALWAYS use the built-in engine. Summaries go to the active model: built-in (as before), a local
  * GGUF model (a second, short-lived engine process used for that job only) or a remote provider (summarizer.ts
  * runs here in main with a provider-backed complete(), after the user's one-time consent per model).
@@ -147,8 +148,10 @@ export type IpcHandle = (channel: string, handler: (event: IpcMainInvokeEvent, .
 /** Options of {@link registerAiIpc}. */
 export interface AiIpcOptions {
   handle: IpcHandle;
-  /** Main's `send(channel, ...args)` to the window. */
-  send: (channel: string, ...args: unknown[]) => void;
+  /** Sends to every app window (model, engine, model list and pull events). */
+  broadcast: (channel: string, ...args: unknown[]) => void;
+  /** Sends to one app window, by its webContents id (the events of a job go only to the window that started it). */
+  sendTo: (owner: number, channel: string, ...args: unknown[]) => void;
   /** Returns the validated settings object. */
   getSettings: () => Record<string, unknown>;
   /** Passed by main; not used here. */
@@ -166,7 +169,8 @@ export interface AiIpcOptions {
 /** The running AI services as returned to main. */
 export interface AiService {
   onSettingsChanged(values?: Record<string, unknown>): void;
-  onWindowClosed(): void;
+  /** Cancels the AI work a closed window had started (owner = its webContents id). */
+  onWindowClosed(owner: number): void;
   dispose(): Promise<void>;
 }
 
@@ -233,6 +237,8 @@ interface Waiter {
 interface TextJobState {
   kind: 'summary' | 'rewrite' | 'chat';
   jobId: number;
+  /** webContents id of the window that started the job: only it gets the job's events and may cancel or answer it. */
+  owner: number;
   controller: AbortController;
   targetId: string | null;
   waiter: Waiter | null;
@@ -518,7 +524,7 @@ async function checkModelFile(file: string): Promise<number> {
  * @param options See {@link AiIpcOptions}.
  * @returns Hooks main calls on settings changes, window close and quit.
  */
-export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersion, userStore, log }: AiIpcOptions): AiService {
+export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userDataDir, appVersion, userStore, log }: AiIpcOptions): AiService {
   const manager = createModelManager({ modelsDir: path.join(userDataDir, 'models'), appVersion, log });
   const engine = createEngine({
     workerPath: path.join(__dirname, 'aiWorker.js'),
@@ -532,7 +538,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
   const registry = createModelRegistry({ userDataDir, secretStore: secrets, integrity, log });
   const learning = createLearning({ userStore, getSettings, log });
 
-  let suggestion: { reqId: number; controller: AbortController } | null = null;
+  let suggestion: { reqId: number; owner: number; controller: AbortController } | null = null;
   let textJob: TextJobState | null = null;
   /** Second engine process of the running local-model summary (null otherwise). */
   let localEngine: Engine | null = null;
@@ -548,7 +554,10 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
   let previous = getSettings();
   let modelState: ModelStatus['state'] | null = null;
 
-  const emit = (event: AiEvent): void => send(EVENT_CHANNEL, event);
+  const emit = (event: AiEvent): void => broadcast(EVENT_CHANNEL, event);
+  /** The running text job of the window that sent an IPC call, or null (another window's job is never touched). */
+  const jobOf = (event: IpcMainInvokeEvent): TextJobState | null =>
+    textJob && textJob.owner === event.sender.id ? textJob : null;
   const stopListening = [
     manager.onStatus((status) => {
       emit({ type: 'model', status });
@@ -562,8 +571,8 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     registry.onChange((models) => emit({ type: 'models', models })),
   ];
 
-  function emitProgress(jobId: number, progress: ProgressLike): void {
-    const event: AiSummaryEvent = { type: 'summary', jobId, phase: String(progress.phase) };
+  function emitProgress(job: TextJobState, progress: ProgressLike): void {
+    const event: AiSummaryEvent = { type: 'summary', jobId: job.jobId, phase: String(progress.phase) };
     if (typeof progress.current === 'number' && Number.isFinite(progress.current)) {
       event.current = progress.current;
     }
@@ -573,25 +582,26 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     if (typeof progress.markdown === 'string') {
       event.markdown = progress.markdown;
     }
-    emit(event);
+    sendTo(job.owner, EVENT_CHANNEL, event);
   }
 
-  /** Sends an event of a text job: a `summary`, `rewrite` or `chat` event, depending on the job. */
+  /** Sends an event of a text job (`summary`, `rewrite` or `chat`, by the job's kind) to the window that started it. */
   function emitJob(job: TextJobState, fields: Partial<JobEventFields> & { phase: string }): void {
-    if (job.kind === 'summary') {
-      emit({ type: 'summary', jobId: job.jobId, ...fields });
-    } else if (job.kind === 'rewrite') {
-      emit({ type: 'rewrite', jobId: job.jobId, ...fields });
-    } else {
-      emit({ type: 'chat', jobId: job.jobId, ...fields });
-    }
+    const event: AiEvent =
+      job.kind === 'summary'
+        ? { type: 'summary', jobId: job.jobId, ...fields }
+        : job.kind === 'rewrite'
+          ? { type: 'rewrite', jobId: job.jobId, ...fields }
+          : { type: 'chat', jobId: job.jobId, ...fields };
+    sendTo(job.owner, EVENT_CHANNEL, event);
   }
 
-  function cancelWork(): void {
-    if (suggestion) {
+  /** Aborts the running suggestion and text job; with `owner`, only the ones that window started. */
+  function cancelWork(owner?: number): void {
+    if (suggestion && (owner === undefined || suggestion.owner === owner)) {
       suggestion.controller.abort();
     }
-    if (textJob) {
+    if (textJob && (owner === undefined || textJob.owner === owner)) {
       textJob.controller.abort();
     }
   }
@@ -784,7 +794,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
 
   function summaryRunner(job: TextJobState, params: SummaryParams): TargetRunner<SummaryOutcome> {
     const { signal } = job.controller;
-    const onProgress = (progress: ProgressLike): void => emitProgress(job.jobId, progress);
+    const onProgress = (progress: ProgressLike): void => emitProgress(job, progress);
     return {
       onEngine: (target, modelLabel) =>
         target.summarize(
@@ -1086,7 +1096,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     return probe;
   });
 
-  handle('ai:suggest', async (_event, raw) => {
+  handle('ai:suggest', async (event, raw) => {
     const request = validateSuggestRequest(raw);
     const none = { reqId: request.reqId, text: null };
     if (suggestion) {
@@ -1105,7 +1115,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     if (manager.status().state !== 'ready') {
       return none;
     }
-    const current = { reqId: request.reqId, controller: new AbortController() };
+    const current = { reqId: request.reqId, owner: event.sender.id, controller: new AbortController() };
     suggestion = current;
     try {
       const result = await engine.suggest({ ...request, tokenScale: learning.suggestTokenScale() }, current.controller.signal);
@@ -1130,14 +1140,20 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
       }
     }
   });
-  handle('ai:suggest:cancel', (_event, reqId) => {
-    if (suggestion && typeof reqId === 'number' && Number.isSafeInteger(reqId) && suggestion.reqId === reqId) {
+  handle('ai:suggest:cancel', (event, reqId) => {
+    if (
+      suggestion &&
+      suggestion.owner === event.sender.id &&
+      typeof reqId === 'number' &&
+      Number.isSafeInteger(reqId) &&
+      suggestion.reqId === reqId
+    ) {
       suggestion.controller.abort();
     }
     return true;
   });
 
-  handle('ai:summarize', async (_event, raw) => {
+  handle('ai:summarize', async (event, raw) => {
     const { text, name, scope } = validateSummaryRequest(raw, userStore);
     const settings = getSettings();
     const max = clamp(settings['ai.summaryMaxChars'], MIN_SUMMARY_CHARS, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS);
@@ -1163,7 +1179,14 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
 
     const target = pickTarget();
     lastJobId += 1;
-    const job: TextJobState = { kind: 'summary', jobId: lastJobId, controller: new AbortController(), targetId: target.id, waiter: null };
+    const job: TextJobState = {
+      kind: 'summary',
+      jobId: lastJobId,
+      owner: event.sender.id,
+      controller: new AbortController(),
+      targetId: target.id,
+      waiter: null,
+    };
     textJob = job;
     const keyParts: KeyParts = { text, style, chunkTokens, scope };
     let key = '';
@@ -1172,9 +1195,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
       const cached = cacheEnabled ? await cache.get(key) : null;
       if (cached !== null) {
         textJob = null;
-        setImmediate(() =>
-          emit({ type: 'summary', jobId: job.jobId, phase: 'done', current: 1, total: 1, markdown: cached, cached: true })
-        );
+        setImmediate(() => emitJob(job, { phase: 'done', current: 1, total: 1, markdown: cached, cached: true }));
         return { jobId: job.jobId, cached: true };
       }
     } catch (error) {
@@ -1187,13 +1208,14 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     runSummary(job, { text, name, style, chunkTokens, key, keyParts, cacheEnabled, target });
     return { jobId: job.jobId, cached: false };
   });
-  handle('ai:summarize:cancel', (_event, jobId) => {
-    if (textJob && typeof jobId === 'number' && Number.isSafeInteger(jobId) && textJob.jobId === jobId) {
-      textJob.controller.abort();
+  handle('ai:summarize:cancel', (event, jobId) => {
+    const job = jobOf(event);
+    if (job && typeof jobId === 'number' && Number.isSafeInteger(jobId) && job.jobId === jobId) {
+      job.controller.abort();
     }
     return true;
   });
-  handle('ai:rewrite:start', (_event, raw) => {
+  handle('ai:rewrite:start', (event, raw) => {
     let request: RewriteRequestData;
     try {
       request = validateRewriteRequest(raw, userStore);
@@ -1213,7 +1235,14 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     }
     const target = pickTarget();
     lastJobId += 1;
-    const job: TextJobState = { kind: 'rewrite', jobId: lastJobId, controller: new AbortController(), targetId: target.id, waiter: null };
+    const job: TextJobState = {
+      kind: 'rewrite',
+      jobId: lastJobId,
+      owner: event.sender.id,
+      controller: new AbortController(),
+      targetId: target.id,
+      waiter: null,
+    };
     textJob = job;
     if (suggestion) {
       suggestion.controller.abort();
@@ -1221,13 +1250,14 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     runRewrite(job, { ...request, target, hint: learning.rewriteHint(request.mode) });
     return { ok: true, jobId: job.jobId };
   });
-  handle('ai:rewrite:cancel', (_event, jobId) => {
-    if (textJob && textJob.kind === 'rewrite' && typeof jobId === 'number' && Number.isSafeInteger(jobId) && textJob.jobId === jobId) {
-      textJob.controller.abort();
+  handle('ai:rewrite:cancel', (event, jobId) => {
+    const job = jobOf(event);
+    if (job && job.kind === 'rewrite' && typeof jobId === 'number' && Number.isSafeInteger(jobId) && job.jobId === jobId) {
+      job.controller.abort();
     }
     return true;
   });
-  handle('ai:chat:start', (_event, raw) => {
+  handle('ai:chat:start', (event, raw) => {
     const request = validateChatRequest(raw, userStore);
     if ('ok' in request) {
       return request;
@@ -1237,7 +1267,14 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     }
     const target = pickTarget();
     lastJobId += 1;
-    const job: TextJobState = { kind: 'chat', jobId: lastJobId, controller: new AbortController(), targetId: target.id, waiter: null };
+    const job: TextJobState = {
+      kind: 'chat',
+      jobId: lastJobId,
+      owner: event.sender.id,
+      controller: new AbortController(),
+      targetId: target.id,
+      waiter: null,
+    };
     textJob = job;
     if (suggestion) {
       suggestion.controller.abort();
@@ -1246,9 +1283,10 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     return { ok: true, jobId: job.jobId };
   });
   handle('ai:chat:limits', () => chatLimits());
-  handle('ai:chat:cancel', (_event, jobId) => {
-    if (textJob && textJob.kind === 'chat' && typeof jobId === 'number' && Number.isSafeInteger(jobId) && textJob.jobId === jobId) {
-      textJob.controller.abort();
+  handle('ai:chat:cancel', (event, jobId) => {
+    const job = jobOf(event);
+    if (job && job.kind === 'chat' && typeof jobId === 'number' && Number.isSafeInteger(jobId) && job.jobId === jobId) {
+      job.controller.abort();
     }
     return true;
   });
@@ -1291,8 +1329,9 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
     return { cleared: confirmed };
   });
 
-  handle('ai:summarize:retryDefault', (_event, jobId) => {
-    const waiter = textJob && textJob.jobId === jobId ? textJob.waiter : null;
+  handle('ai:summarize:retryDefault', (event, jobId) => {
+    const job = jobOf(event);
+    const waiter = job && job.jobId === jobId ? job.waiter : null;
     if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || !waiter || waiter.kind !== 'failure') {
       return { ok: false, code: 'E_NO_JOB', message: 'There is no failed AI request to retry.' };
     }
@@ -1474,7 +1513,7 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
       if (typeof granted !== 'boolean') {
         throw invalidArgument('Invalid value.');
       }
-      const job = textJob;
+      const job = jobOf(event);
       const waiter = job && job.waiter;
       if (!job || !waiter || waiter.kind !== 'consent' || waiter.id !== modelId) {
         if (granted) {
@@ -1598,9 +1637,9 @@ export function registerAiIpc({ handle, send, getSettings, userDataDir, appVersi
       previous = next;
     },
 
-    /** Cancels summary and suggestion work when the window closes; a running download continues. */
-    onWindowClosed(): void {
-      cancelWork();
+    /** Cancels the summary, rewrite, chat and suggestion work of a window that closed; a running download continues. */
+    onWindowClosed(owner: number): void {
+      cancelWork(owner);
     },
 
     /** Stops everything before quit: jobs, engine, downloader, pending cache writes. */

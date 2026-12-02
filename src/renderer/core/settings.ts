@@ -28,6 +28,8 @@
   async function load(): Promise<boolean> {
     const { values: stored, fresh } = await window.codepad.settings.get();
     values = { ...schema.defaults(), ...stored };
+    // Settings are shared by every window: a change made in another window arrives here and emits its events.
+    window.codepad.settings.onChanged((next) => applyLocal(next));
     return fresh === true;
   }
 

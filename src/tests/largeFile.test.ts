@@ -11,9 +11,9 @@ const events: CpLargeEvent[] = [];
 const OWNER = 1;
 
 const deps = {
-  resolveAllowed: async (p: string): Promise<string> => path.resolve(p),
+  resolveAllowed: async (_owner: number, p: string): Promise<string> => path.resolve(p),
   isSameFile: async (a: string, b: string): Promise<boolean> => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase(),
-  send: (event: CpLargeEvent): void => {
+  send: (_owner: number, event: CpLargeEvent): void => {
     events.push(event);
   },
   fallbackEncoding: (): string => 'windows-1252',

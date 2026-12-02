@@ -19,6 +19,7 @@ A fast, lightweight code and text editor for all kinds of files, powered by the 
 - Open and edit more than text: `.docx` in a rich-text editor, `.xlsx`/`.xls`/`.ods`/`.csv`/`.tsv` in a spreadsheet grid, `.pdf` with in-place text editing (scanned/image-only PDFs open view-only; PDFs are always saved as a new file)
 - Local AI (runs on your computer): grey "ghost text" suggestions while you type and one-click summaries of text, Word, Excel/CSV and PDF documents (see AI features below)
 - Word suggestions while typing (words from all open tabs plus code snippets), always available with `Ctrl+Space`
+- Explorer file management: toolbar (New File, New Folder, Refresh, Collapse Folders) and a right-click menu on files, folders and empty space; rename (F2), delete to the trash (Delete, after a confirmation), cut/copy/paste (Ctrl+X/C/V), drag and drop to move (hold Ctrl to copy), multi-select with Ctrl/Shift click, Copy Path, Copy Relative Path and Reveal in the file manager. Open tabs follow renamed or moved files; a deleted file's tab stays open as an unsaved tab. File > New Folder, File > New File... (name inside the selected folder, or any place via Save As), File > Close Folder. Ctrl+B hides or shows the sidebar.
 - Session restore: open tabs, unsaved edits and the opened folder come back after you close and reopen the app
 - Unsaved-changes protection when closing a single tab
 
@@ -79,6 +80,12 @@ Build an installer with `npm run dist:win`, `dist:mac` or `dist:linux`. Results 
 `CodePad --install-model [--silent]` only downloads the AI model and exits (used by the Windows installer; exit codes 0 ready, 2 cancelled, 3 offline, 4 integrity, 5 disk space, 6 locked, 1 other).
 
 `CodePad [files...] [-n<line>] [-nosession]`: open the files (also in a running instance), jump to a line in the first one, or start without restoring the previous session.
+
+`codepad .` / `codepad <folder>` / `codepad <file>` works like VS Code's `code .`: the terminal returns at once and relative paths resolve against the current folder. If CodePad is already running, a folder opens in a new window and files open in the focused window (after a confirmation). The Windows installer adds the `codepad` command to your PATH (open a new terminal afterwards); on macOS and Linux link the bundled script once (see SETUP.md).
+
+## Windows
+
+All windows run in one CodePad process. File > New Window (Ctrl+Shift+N) opens an empty window; each window has its own folder and open files, and a folder or file opened in one window is not accessible from another. Only the first window restores and saves the previous session; closing any other window asks about unsaved changes. Windows can be resized down to just the title bar and remember their size and position.
 
 ## Large files
 

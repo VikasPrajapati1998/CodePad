@@ -29,8 +29,9 @@
         <div id="panel-explorer">
           <div id="sidebar-header">
             <span id="folder-name">No folder open</span>
+            <div id="explorer-toolbar" role="toolbar" aria-label="Explorer actions" hidden></div>
           </div>
-          <div id="file-tree"></div>
+          <div id="file-tree" role="tree" aria-label="Files" tabindex="0"></div>
         </div>
       </div>
     </aside>
@@ -89,6 +90,7 @@
   <script src="core/features.js"></script>
   <script src="core/versions.js"></script>
   <script src="core/largeTabs.js"></script>
+  <script src="core/explorer.js"></script>
   <script src="editors/common.js"></script>
   <script src="editors/docx-editor.js"></script>
   <script src="editors/sheet-editor.js"></script>

@@ -1,7 +1,7 @@
 {
   "name": "codepad",
   "productName": "CodePad",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "description": "A fast, lightweight code and text editor for all kinds of files.",
   "author": "CodePad",
   "main": "dist/main.js",
@@ -186,6 +186,12 @@
       "signExts": [
         ".dll",
         ".node"
+      ],
+      "extraFiles": [
+        {
+          "from": "build/bin/codepad.cmd",
+          "to": "bin/codepad.cmd"
+        }
       ]
     },
     "nsis": {
@@ -205,7 +211,13 @@
         "node_modules/@node-llama-cpp/mac-${arch}*/**"
       ],
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extraResources": [
+        {
+          "from": "build/bin/codepad",
+          "to": "bin/codepad"
+        }
+      ]
     },
     "linux": {
       "target": [
@@ -215,6 +227,12 @@
       "category": "Development",
       "files": [
         "node_modules/@node-llama-cpp/linux-${arch}/**"
+      ],
+      "extraFiles": [
+        {
+          "from": "build/bin/codepad",
+          "to": "bin/codepad"
+        }
       ]
     },
     "fileAssociations": [

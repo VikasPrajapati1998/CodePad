@@ -37,14 +37,20 @@ const BINARY_SIGNATURES: Record<string, Buffer> = {
 /** Windows device names, which open hardware instead of a file (with or without an extension). */
 const RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
-/** Real paths of individual files the user chose (open dialog, save dialog, drop). */
-const approvedFiles = new Set<string>();
-/** Lexical (as chosen, normalized) path of each approved file -> its real path, for the pre-check before any disk access. */
-const lexicalFiles = new Map<string, string>();
-/** Real path of the folder the user opened; everything beneath it is accessible. */
-let approvedRoot: string | null = null;
-/** The folder as the user chose it (before symlink resolution), for the lexical pre-check. */
-let lexicalRoot: string | null = null;
+/**
+ * The grants of one app window: what the user chose in that window (files, the opened folder). Every window has
+ * its own, so a folder or file approved in one window is never reachable from another.
+ */
+interface Grants {
+  /** Real paths of individual files the user chose (open dialog, save dialog, drop). */
+  files: Set<string>;
+  /** Lexical (as chosen, normalized) path of each approved file -> its real path, for the pre-check before any disk access. */
+  lexicalFiles: Map<string, string>;
+  /** Real path of the folder the user opened; everything beneath it is accessible. */
+  root: string | null;
+  /** The folder as the user chose it (before symlink resolution), for the lexical pre-check. */
+  lexicalRoot: string | null;
+}
 
 const NOT_GRANTED = 'Access to this path has not been granted.';
 
@@ -198,28 +204,28 @@ function isInside(root: string, target: string): boolean {
 }
 
 /** True when the path, taken as written (no disk access), is an approved file or lies in an approved folder. */
-function isLexicallyAllowed(p: string): boolean {
+function isLexicallyAllowed(grants: Grants, p: string): boolean {
   const key = normalize(path.resolve(p));
   const inside = (root: string | null): boolean => root !== null && (key === normalize(root) || isInside(root, key));
-  return approvedFiles.has(key) || lexicalFiles.has(key) || inside(lexicalRoot) || inside(approvedRoot);
+  return grants.files.has(key) || grants.lexicalFiles.has(key) || inside(grants.lexicalRoot) || inside(grants.root);
 }
 
 /**
  * Resolves a renderer-supplied path and rejects it unless the user granted access to it. The allow-list is checked
  * on the written path before the disk is touched, so a path outside it never reveals whether it exists.
  */
-async function resolveAllowedImpl(p: unknown): Promise<string> {
+async function resolveAllowedImpl(grants: Grants, p: unknown): Promise<string> {
   assertUsablePath(p);
-  if (!isLexicallyAllowed(p)) {
+  if (!isLexicallyAllowed(grants, p)) {
     throw new Error(NOT_GRANTED);
   }
   const real = await realpathOrParent(p);
   if (isUncPath(real)) {
     throw new Error('Network (UNC) paths are not supported.');
   }
+  const { root } = grants;
   const allowed =
-    approvedFiles.has(normalize(real)) ||
-    (approvedRoot !== null && (normalize(real) === normalize(approvedRoot) || isInside(approvedRoot, real)));
+    grants.files.has(normalize(real)) || (root !== null && (normalize(real) === normalize(root) || isInside(root, real)));
   if (!allowed) {
     throw new Error(NOT_GRANTED);
   }
@@ -228,22 +234,17 @@ async function resolveAllowedImpl(p: unknown): Promise<string> {
 const resolveAllowed = bounded(resolveAllowedImpl);
 
 /** True when the user has granted access to the path. Never throws. */
-async function isAllowed(p: unknown): Promise<boolean> {
+async function isAllowed(grants: Grants, p: unknown): Promise<boolean> {
   try {
-    await resolveAllowed(p);
+    await resolveAllowed(grants, p);
     return true;
   } catch {
     return false;
   }
 }
 
-/** The currently opened workspace folder (real path), or null. */
-function getApprovedRoot(): string | null {
-  return approvedRoot;
-}
-
 /** Records a user-chosen file (from a dialog, drop or main-held list) as accessible; returns its real path. */
-async function approveFileImpl(p: unknown): Promise<string> {
+async function approveFileImpl(grants: Grants, p: unknown): Promise<string> {
   assertUsablePath(p);
   const real = await realpathOrParent(p);
   if (isUncPath(real)) {
@@ -258,33 +259,62 @@ async function approveFileImpl(p: unknown): Promise<string> {
       throw error;
     }
   }
-  approvedFiles.add(normalize(real));
-  lexicalFiles.set(normalize(path.resolve(p)), normalize(real));
+  grants.files.add(normalize(real));
+  grants.lexicalFiles.set(normalize(path.resolve(p)), normalize(real));
   return real;
 }
 const approveFile = bounded(approveFileImpl);
 
 /** Withdraws the approval of one file (after it was renamed or moved to the trash); a path under the opened folder stays reachable through the folder. */
-function revokeFile(p: unknown): void {
+function revokeFile(grants: Grants, p: unknown): void {
   if (typeof p !== 'string' || !path.isAbsolute(p)) {
     return;
   }
   const key = normalize(path.resolve(p));
-  const real = lexicalFiles.get(key) ?? key;
-  approvedFiles.delete(real);
-  approvedFiles.delete(key);
-  lexicalFiles.forEach((target, lexical) => {
+  const real = grants.lexicalFiles.get(key) ?? key;
+  grants.files.delete(real);
+  grants.files.delete(key);
+  grants.lexicalFiles.forEach((target, lexical) => {
     if (target === real || lexical === key) {
-      lexicalFiles.delete(lexical);
+      grants.lexicalFiles.delete(lexical);
     }
   });
+}
+
+/** Withdraws every file approval at or below a folder path (after the folder was renamed, moved or trashed). */
+function revokeUnder(grants: Grants, p: unknown): void {
+  if (typeof p !== 'string' || !path.isAbsolute(p)) {
+    return;
+  }
+  const key = normalize(path.resolve(p));
+  const covered = (candidate: string): boolean => candidate === key || isInside(key, candidate);
+  grants.files.forEach((real) => {
+    if (covered(real)) {
+      grants.files.delete(real);
+    }
+  });
+  grants.lexicalFiles.forEach((real, lexical) => {
+    if (covered(lexical) || covered(real)) {
+      grants.lexicalFiles.delete(lexical);
+    }
+  });
+}
+
+/** Forgets the workspace folder (Close Folder); individually approved files stay approved. */
+function clearRoot(grants: Grants): void {
+  grants.root = null;
+  grants.lexicalRoot = null;
 }
 
 /**
  * Records the user-chosen workspace folder, replacing any previous one. A filesystem root is never accepted;
  * a folder restored from a saved session may not be the home directory itself either.
  */
-async function approveRootImpl(p: unknown, { fromSession = false }: { fromSession?: boolean } = {}): Promise<void> {
+async function approveRootImpl(
+  grants: Grants,
+  p: unknown,
+  { fromSession = false }: { fromSession?: boolean } = {},
+): Promise<void> {
   assertUsablePath(p);
   await assertNoRemoteLinks(p);
   const real = await fs.realpath(p);
@@ -300,8 +330,8 @@ async function approveRootImpl(p: unknown, { fromSession = false }: { fromSessio
   if (fromSession && normalize(real) === normalize(await fs.realpath(os.homedir()))) {
     throw new Error('The home folder cannot be restored as the workspace.');
   }
-  approvedRoot = real;
-  lexicalRoot = path.resolve(p);
+  grants.root = real;
+  grants.lexicalRoot = path.resolve(p);
 }
 const approveRoot = bounded(approveRootImpl);
 
@@ -313,10 +343,11 @@ const approveRoot = bounded(approveRootImpl);
  * @param options `encoding` forces decoding with that id.
  */
 async function readTextFileImpl(
+  grants: Grants,
   p: string,
   { encoding = null, fallback }: { encoding?: string | null; fallback?: string } = {},
 ): Promise<CpReadTextResult> {
-  const real = await resolveAllowed(p);
+  const real = await resolveAllowed(grants, p);
   if (encoding !== null && !textCodec.isKnownEncoding(encoding)) {
     throw new Error('Unknown encoding.');
   }
@@ -462,6 +493,7 @@ const writeAtomicStream = bounded(writeAtomicStreamImpl);
  * @returns The lossy result means nothing was written.
  */
 async function writeTextFileImpl(
+  grants: Grants,
   p: string,
   content: unknown,
   encoding = 'utf8',
@@ -473,7 +505,7 @@ async function writeTextFileImpl(
   if (!textCodec.isKnownEncoding(encoding)) {
     throw new Error('Unknown encoding.');
   }
-  const real = await resolveAllowed(p);
+  const real = await resolveAllowed(grants, p);
   if (!allowLossy) {
     const check = textCodec.checkEncodable(content, encoding);
     if (check.lossy) {
@@ -485,8 +517,8 @@ async function writeTextFileImpl(
 }
 
 /** Reads a document/spreadsheet/PDF as raw bytes; the extension decides the size cap. */
-async function readBinaryFileImpl(p: string): Promise<CpReadBinaryResult> {
-  const real = await resolveAllowed(p);
+async function readBinaryFileImpl(grants: Grants, p: string): Promise<CpReadBinaryResult> {
+  const real = await resolveAllowed(grants, p);
   const limit = BINARY_READ_LIMITS[path.extname(real).toLowerCase()];
   if (limit === undefined) {
     throw new Error('Unsupported file type.');
@@ -508,8 +540,8 @@ async function readBinaryFileImpl(p: string): Promise<CpReadBinaryResult> {
 }
 
 /** Writes bytes produced by an editor view; only known formats are accepted and their signature is checked. */
-async function writeBinaryFileImpl(p: string, buffer: Buffer): Promise<CpFileStamp> {
-  const real = await resolveAllowed(p);
+async function writeBinaryFileImpl(grants: Grants, p: string, buffer: Buffer): Promise<CpFileStamp> {
+  const real = await resolveAllowed(grants, p);
   const ext = path.extname(real).toLowerCase();
   if (!BINARY_WRITE_EXTENSIONS.has(ext)) {
     throw new Error('Unsupported file type.');
@@ -525,8 +557,8 @@ async function writeBinaryFileImpl(p: string, buffer: Buffer): Promise<CpFileSta
 }
 
 /** Stat of an allowed path; a missing file is reported as data, not an error. */
-async function statFileImpl(p: string): Promise<CpStatResult> {
-  const real = await resolveAllowed(p);
+async function statFileImpl(grants: Grants, p: string): Promise<CpStatResult> {
+  const real = await resolveAllowed(grants, p);
   try {
     const stat = await fs.stat(real);
     return { exists: true, isFile: stat.isFile(), mtimeMs: stat.mtimeMs, size: stat.size };
@@ -539,11 +571,11 @@ async function statFileImpl(p: string): Promise<CpStatResult> {
 }
 
 /** Streams a regular file through a hash. */
-async function hashFileImpl(p: string, algo: string): Promise<CpHashResult> {
+async function hashFileImpl(grants: Grants, p: string, algo: string): Promise<CpHashResult> {
   if (!HASH_ALGORITHMS.has(algo)) {
     throw new Error('Unsupported hash algorithm.');
   }
-  const real = await resolveAllowed(p);
+  const real = await resolveAllowed(grants, p);
   const stat = await fs.stat(real);
   if (!stat.isFile()) {
     throw new Error('Not a regular file.');
@@ -580,8 +612,8 @@ async function isSameFile(a: unknown, b: unknown): Promise<boolean> {
  * True when both paths resolve to the same file and the first is already approved. Never throws.
  * Used by the renderer to open one tab per file even when the paths differ in case, `.` segments or links.
  */
-async function isSameApprovedFile(a: unknown, b: unknown): Promise<boolean> {
-  return (await isAllowed(a)) && (await isSameFile(a, b));
+async function isSameApprovedFile(grants: Grants, a: unknown, b: unknown): Promise<boolean> {
+  return (await isAllowed(grants, a)) && (await isSameFile(a, b));
 }
 
 /**
@@ -589,7 +621,7 @@ async function isSameApprovedFile(a: unknown, b: unknown): Promise<boolean> {
  * opened folder nor loop; links to files are kept only when the target is inside the approved area.
  * Windows reports junctions as plain directories, so every directory is lstat-ed.
  */
-async function toDirEntry(real: string, p: string, entry: fsSync.Dirent): Promise<CpDirEntry | null> {
+async function toDirEntry(grants: Grants, real: string, p: string, entry: fsSync.Dirent): Promise<CpDirEntry | null> {
   const full = path.join(real, entry.name);
   const listed = { name: entry.name, path: path.join(p, entry.name) };
   try {
@@ -597,7 +629,7 @@ async function toDirEntry(real: string, p: string, entry: fsSync.Dirent): Promis
     if (!isLink) {
       return { ...listed, isDirectory: entry.isDirectory() };
     }
-    const target = await resolveAllowed(full);
+    const target = await resolveAllowed(grants, full);
     return (await fs.stat(target)).isFile() ? { ...listed, isDirectory: false } : null;
   } catch {
     // Vanished, broken link, outside the approved area or a network target: not listed.
@@ -605,10 +637,10 @@ async function toDirEntry(real: string, p: string, entry: fsSync.Dirent): Promis
   }
 }
 
-async function readDirectoryImpl(p: string): Promise<CpDirEntry[]> {
-  const real = await resolveAllowed(p);
+async function readDirectoryImpl(grants: Grants, p: string): Promise<CpDirEntry[]> {
+  const real = await resolveAllowed(grants, p);
   const entries = await fs.readdir(real, { withFileTypes: true });
-  const listed = await Promise.all(entries.map((entry) => toDirEntry(real, p, entry)));
+  const listed = await Promise.all(entries.map((entry) => toDirEntry(grants, real, p, entry)));
   return listed
     .filter((entry): entry is CpDirEntry => entry !== null)
     .sort((a, b) =>
@@ -626,26 +658,84 @@ const statFile = bounded(statFileImpl);
 const hashFile = bounded(hashFileImpl);
 const readDirectory = bounded(readDirectoryImpl);
 
+/**
+ * What a path from a command line names, checked like any user path first (absolute, no UNC, no ADS or reserved
+ * names, no link to a network target). Never throws; null when unusable, missing or neither a file nor a folder.
+ */
+async function pathKind(p: unknown): Promise<'file' | 'directory' | null> {
+  try {
+    assertUsablePath(p);
+    await assertNoRemoteLinks(p);
+    const stat = await fs.stat(p);
+    return stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The allow-list of one app window and the file operations checked against it. main.ts creates one per window
+ * (`createAccessScope`) and hands it to every handler of that window; nothing approved here is visible elsewhere.
+ */
+export interface AccessScope {
+  /** Records a user-chosen file (dialog, drop, main-held list) as accessible; resolves with its real path. */
+  approveFile(p: unknown): Promise<string>;
+  /** Withdraws one file approval (after a rename or trash); a path under the opened folder stays reachable. */
+  revokeFile(p: unknown): void;
+  /** Withdraws every file approval at or below a folder path (after a folder rename, move or trash). */
+  revokeUnder(p: unknown): void;
+  /** Forgets the opened folder (Close Folder); approved files stay approved. */
+  clearRoot(): void;
+  /** Makes the folder this window's workspace, replacing the previous one (never a filesystem root). */
+  approveRoot(p: unknown, options?: { fromSession?: boolean }): Promise<void>;
+  /** Resolves a renderer-supplied path and rejects it unless this window was granted access. */
+  resolveAllowed(p: unknown): Promise<string>;
+  /** True when this window was granted access to the path. Never throws. */
+  isAllowed(p: unknown): Promise<boolean>;
+  /** The window's opened folder (real path), or null. */
+  getApprovedRoot(): string | null;
+  isSameApprovedFile(a: unknown, b: unknown): Promise<boolean>;
+  readTextFile(p: string, options?: { encoding?: string | null; fallback?: string }): Promise<CpReadTextResult>;
+  writeTextFile(p: string, content: unknown, encoding?: string, options?: CpWriteOptions): Promise<CpWriteTextResult>;
+  readBinaryFile(p: string): Promise<CpReadBinaryResult>;
+  writeBinaryFile(p: string, buffer: Buffer): Promise<CpFileStamp>;
+  statFile(p: string): Promise<CpStatResult>;
+  hashFile(p: string, algo: string): Promise<CpHashResult>;
+  readDirectory(p: string): Promise<CpDirEntry[]>;
+}
+
+/** A new, empty allow-list (nothing approved, no folder) for one window. */
+function createAccessScope(): AccessScope {
+  const grants: Grants = { files: new Set(), lexicalFiles: new Map(), root: null, lexicalRoot: null };
+  return Object.freeze({
+    approveFile: (p: unknown) => approveFile(grants, p),
+    revokeFile: (p: unknown) => revokeFile(grants, p),
+    revokeUnder: (p: unknown) => revokeUnder(grants, p),
+    clearRoot: () => clearRoot(grants),
+    approveRoot: (p: unknown, options?: { fromSession?: boolean }) => approveRoot(grants, p, options),
+    resolveAllowed: (p: unknown) => resolveAllowed(grants, p),
+    isAllowed: (p: unknown) => isAllowed(grants, p),
+    getApprovedRoot: () => grants.root,
+    isSameApprovedFile: (a: unknown, b: unknown) => isSameApprovedFile(grants, a, b),
+    readTextFile: (p: string, options?: { encoding?: string | null; fallback?: string }) => readTextFile(grants, p, options),
+    writeTextFile: (p: string, content: unknown, encoding?: string, options?: CpWriteOptions) =>
+      writeTextFile(grants, p, content, encoding, options),
+    readBinaryFile: (p: string) => readBinaryFile(grants, p),
+    writeBinaryFile: (p: string, buffer: Buffer) => writeBinaryFile(grants, p, buffer),
+    statFile: (p: string) => statFile(grants, p),
+    hashFile: (p: string, algo: string) => hashFile(grants, p, algo),
+    readDirectory: (p: string) => readDirectory(grants, p),
+  });
+}
+
 export {
   FULL_LOAD_BYTES,
-  approveFile,
-  revokeFile,
-  approveRoot,
-  isAllowed,
+  createAccessScope,
+  pathKind,
   isUsablePath,
   isSameFile,
-  isSameApprovedFile,
-  resolveAllowed,
-  getApprovedRoot,
   assertWindowsSafe,
   isInside,
   writeAtomic,
   writeAtomicStream,
-  readTextFile,
-  writeTextFile,
-  readBinaryFile,
-  writeBinaryFile,
-  statFile,
-  hashFile,
-  readDirectory,
 };

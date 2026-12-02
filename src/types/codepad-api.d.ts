@@ -288,6 +288,14 @@ interface CpOpenPathsEvent {
   /** Already approved by main. */
   paths: string[];
   line?: number;
+  /** A folder from the command line, already approved by main as this window's workspace; shown before the files. */
+  folder?: string;
+}
+
+/** What main tells a window about itself (`window:info`). */
+interface CpWindowInfo {
+  /** True for the window that restored session.json and keeps writing it; other windows ask before losing unsaved work. */
+  ownsSession: boolean;
 }
 
 // ---------- AI ----------
@@ -559,6 +567,9 @@ interface CpFileOpFailure {
 }
 type CpFileOpResult<T extends object = object> = ({ ok: true } & T) | CpFileOpFailure;
 
+/** Outcome for one source of `files:copy` / `files:moveEntries`; `skipped` counts links left out of a copied folder. */
+type CpTransferItem = { from: string; ok: true; path: string; skipped?: number } | (CpFileOpFailure & { from: string });
+
 // ---------- Spelling ----------
 
 interface CpSpellMisspelling {
@@ -681,6 +692,9 @@ interface CpIpcChannels {
   'sessions:delete': CpChannel<[id: string], void>;
   'window:setFullScreen': CpChannel<[value: boolean], void>;
   'window:setAlwaysOnTop': CpChannel<[value: boolean], void>;
+  /** Opens a new, empty app window in this process. */
+  'window:new': CpChannel<[], void>;
+  'window:info': CpChannel<[], CpWindowInfo>;
   'search:start': CpChannel<[options: CpSearchStartOptions], { searchId: string }>;
   'search:cancel': CpChannel<[searchId: string], boolean>;
   'watch:add': CpChannel<[path: string], { ok: boolean }>;
@@ -725,13 +739,23 @@ interface CpIpcChannels {
   'ai:learn:resetHints': CpChannel<[], { reset: boolean }>;
   /** Creates a new file (never overwrites) inside the opened folder; the path is approved afterwards. */
   'files:create': CpChannel<[path: string, content: string], CpFileOpResult<{ path: string }>>;
-  /** `newName` is a bare file name; the file stays in its folder and nothing is overwritten. */
-  'files:rename': CpChannel<[path: string, newName: string], CpFileOpResult<{ path: string }>>;
+  /** Creates an empty file `name` (bare name) in `parentDir` inside the opened folder; never overwrites; the path is approved. */
+  'files:newFile': CpChannel<[parentDir: string, name: string], CpFileOpResult<{ path: string }>>;
+  /** `newName` is a bare name; the file or folder stays in its folder and nothing is overwritten. Approvals under the old path are withdrawn. `userInitiated: true` (Explorer) skips the assistant-only name blocklist. */
+  'files:rename': CpChannel<[path: string, newName: string, userInitiated?: boolean], CpFileOpResult<{ path: string }>>;
+  /** Copies files/folders (1 to 200, inside the opened folder) into `destDir`; a taken name gets " copy" / " copy 2". One result per source. */
+  'files:copy': CpChannel<[paths: string[], destDir: string], CpFileOpResult<{ items: CpTransferItem[] }>>;
+  /** Moves files/folders into `destDir` (cut+paste, drag and drop); a taken name fails with code `exists`. One result per source. */
+  'files:moveEntries': CpChannel<[paths: string[], destDir: string], CpFileOpResult<{ items: CpTransferItem[] }>>;
+  /** Close Folder: forgets the opened folder. `keepPaths` (open tabs' files) are re-approved individually first so they stay saveable. */
+  'folder:close': CpChannel<[keepPaths: string[]], { ok: true }>;
+  /** Native "name the new folder" dialog for when no folder is open: creates it and opens it as the folder. `cancelled` when dismissed. */
+  'dialog:newFolder': CpChannel<[], CpFileOpResult<{ path: string }>>;
   /** Moves a file into another folder inside the opened folder, keeping its name; nothing is overwritten. */
   'files:move': CpChannel<[path: string, destDir: string], CpFileOpResult<{ path: string }>>;
   /** Creates the folder `name` (a bare folder name) in `parentDir` inside the opened folder; never reuses an existing one. */
-  'files:mkdir': CpChannel<[parentDir: string, name: string], CpFileOpResult<{ path: string }>>;
-  /** Main asks Yes/No in a native box, then moves the file to the OS trash. */
+  'files:mkdir': CpChannel<[parentDir: string, name: string, userInitiated?: boolean], CpFileOpResult<{ path: string }>>;
+  /** Main asks Yes/No in a native box, then moves the file or folder to the OS trash (never the opened folder). */
   'files:trash': CpChannel<[path: string], CpFileOpResult>;
   'ai:models:list': CpChannel<[], { ok: true; models: CpAiModelEntry[] }>;
   /** A `gguf-file` spec opens a native file dialog in main; the path never reaches the renderer. */
@@ -837,10 +861,20 @@ interface CodePadApi {
     trash: CpInvoke<'files:trash'>;
     move: CpInvoke<'files:move'>;
     mkdir: CpInvoke<'files:mkdir'>;
+    newFile: CpInvoke<'files:newFile'>;
+    copy: CpInvoke<'files:copy'>;
+    moveEntries: CpInvoke<'files:moveEntries'>;
   };
+  closeFolder: CpInvoke<'folder:close'>;
+  newFolderDialog: CpInvoke<'dialog:newFolder'>;
   spell: { check: CpInvoke<'spell:check'>; addWord: CpInvoke<'spell:addWord'> };
   grammar: { check: CpInvoke<'grammar:check'> };
-  settings: { get: CpInvoke<'settings:get'>; patch: CpInvoke<'settings:set'> };
+  settings: {
+    get: CpInvoke<'settings:get'>;
+    patch: CpInvoke<'settings:set'>;
+    /** Main's validated values after any window changed a setting. */
+    onChanged: CpSubscribe<SettingsValues>;
+  };
   commands: { table: CpInvoke<'commands:table'> };
   recent: {
     list: CpInvoke<'recent:list'>;
@@ -858,6 +892,8 @@ interface CodePadApi {
   window: {
     setFullScreen: CpInvoke<'window:setFullScreen'>;
     setAlwaysOnTop: CpInvoke<'window:setAlwaysOnTop'>;
+    newWindow: CpInvoke<'window:new'>;
+    info: CpInvoke<'window:info'>;
   };
   ai: {
     status: CpInvoke<'ai:getStatus'>;

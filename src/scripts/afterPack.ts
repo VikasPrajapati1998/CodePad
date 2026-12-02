@@ -62,7 +62,26 @@ function assertEngineFiles(appDir: string, target: string): void {
   }
 }
 
-/** electron-builder hook: checks the AI engine files and disables Electron features CodePad does not need. */
+/**
+ * Checks the `codepad` command-line launcher (build/bin, copied by extraFiles/extraResources) and makes the shell
+ * script executable, since a checkout on Windows or an archive may have lost its mode bits.
+ */
+function prepareLauncher(electronPlatformName: string, appOutDir: string, productName: string): void {
+  const launcher =
+    electronPlatformName === 'win32'
+      ? path.join(appOutDir, 'bin', 'codepad.cmd')
+      : electronPlatformName === 'darwin'
+        ? path.join(appOutDir, `${productName}.app`, 'Contents', 'Resources', 'bin', 'codepad')
+        : path.join(appOutDir, 'bin', 'codepad');
+  if (!fs.existsSync(launcher)) {
+    throw new Error(`The codepad command-line launcher is missing from the package: ${launcher} does not exist.`);
+  }
+  if (electronPlatformName !== 'win32') {
+    fs.chmodSync(launcher, 0o755);
+  }
+}
+
+/** electron-builder hook: checks the AI engine and launcher files and disables Electron features CodePad does not need. */
 export default async function afterPack(context: AfterPackContext): Promise<void> {
   // @electron/fuses is an ES module, so the CommonJS build loads it with a dynamic import.
   const { flipFuses, FuseVersion, FuseV1Options } = await import('@electron/fuses');
@@ -73,6 +92,7 @@ export default async function afterPack(context: AfterPackContext): Promise<void
     appDirOf(electronPlatformName, appOutDir, productName),
     `${electronPlatformName}-${ARCH_NAMES[arch] || arch}`,
   );
+  prepareLauncher(electronPlatformName, appOutDir, productName);
 
   let executable: string;
   if (electronPlatformName === 'darwin') {

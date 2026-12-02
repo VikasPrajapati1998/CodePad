@@ -270,4 +270,45 @@ const macros = {
   },
 };
 
-export { readJson, writeJson, listNames, remove, cleanText, recent, macros };
+// ---------- Window state ----------
+
+const WINDOW_STATE_FILE = 'window-state.json';
+/** Larger than any real screen arrangement; anything beyond is a corrupt file. */
+const MAX_WINDOW_COORD = 100000;
+
+/** Size, position and maximized flag of the last window that closed (no paths, so unsigned). */
+export interface WindowState {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+const isCoord = (value: unknown, min: number): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= min && value <= MAX_WINDOW_COORD;
+
+/** Keeps a stored window state only when every field is a sane integer; null otherwise. */
+function normalizeWindowState(raw: Record<string, unknown> | null, minWidth: number, minHeight: number): WindowState | null {
+  if (!raw) {
+    return null;
+  }
+  const { x, y, width, height } = raw;
+  if (!isCoord(x, -MAX_WINDOW_COORD) || !isCoord(y, -MAX_WINDOW_COORD) || !isCoord(width, minWidth) || !isCoord(height, minHeight)) {
+    return null;
+  }
+  return { x, y, width, height, maximized: raw.maximized === true };
+}
+
+const windowState = {
+  /** The stored state, or null when there is none or it is invalid (main still checks it against the displays). */
+  async get(minWidth: number, minHeight: number): Promise<WindowState | null> {
+    const { data, integrity: state } = await readJson(WINDOW_STATE_FILE);
+    return state === 'ok' ? normalizeWindowState(data, minWidth, minHeight) : null;
+  },
+  async set(value: WindowState): Promise<void> {
+    await writeJson(WINDOW_STATE_FILE, { version: 1, ...value });
+  },
+};
+
+export { readJson, writeJson, listNames, remove, cleanText, recent, macros, windowState };

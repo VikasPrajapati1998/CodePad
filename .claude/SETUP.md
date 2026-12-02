@@ -33,9 +33,16 @@ AI model: the model manager (main process, `modelDownloader.js`) downloads `qwen
 
 Installer behaviour: the Windows NSIS installer (`build/installer.nsh`, INetC plugin) probes the model server before writing any file (Retry/Cancel), then runs `CodePad.exe --install-model [--silent]` as the real user (Abort/Retry/Ignore on failure) and removes `models/` on uninstall. `--install-model` exit codes: 0 ready, 2 cancelled, 3 offline, 4 integrity, 5 disk space, 6 locked by another process for 30 min, 1 other; silent installer error levels: 5 no internet, 6 aborted after model failure, 7 installed without the model. The .deb pre-install script (`build/linux/deb-preinst.sh`) checks internet access with curl/wget and aborts without it. macOS, AppImage and the Windows portable build download on first launch. `NOTICE` (shipped) lists the model and engine licenses.
 
-User data lives in Electron's userData folder: `settings.json`, `recent.json`, `macros.json`, `session.json`, `sessions/`, `store.key`, `summary-cache.json` (AI summaries) and `models/` (AI model). Delete a file (or the folder) to reset it. An old unsigned `session.json` from an earlier version fails the integrity check once; only untitled text is restored from it.
+User data lives in Electron's userData folder: `settings.json`, `recent.json`, `macros.json`, `window-state.json`, `session.json`, `sessions/`, `store.key`, `summary-cache.json` (AI summaries) and `models/` (AI model). Delete a file (or the folder) to reset it. An old unsigned `session.json` from an earlier version fails the integrity check once; only untitled text is restored from it.
 
-Command line: `CodePad file1 file2` opens files (also from a second instance), `-n<line>` jumps to a line in the first file (`-n42`), `-nosession` skips restoring the previous session once.
+Command line: `CodePad file1 file2` opens files (also from a second instance), `-n<line>` jumps to a line in the first file (`-n42`), `-nosession` skips restoring the previous session once. A folder argument opens that folder (`codepad .`); in a running instance it opens a new window, files go to the focused window.
+
+`codepad` command (launchers in `build/bin/`, shipped by `win.extraFiles`, `mac.extraResources`, `linux.extraFiles`; `afterPack` checks them and sets mode 755):
+- Windows (NSIS installer): `<install dir>\bin\codepad.cmd`; the installer appends `<install dir>\bin` to the per-user PATH (`HKCU\Environment`) and the uninstaller removes it (not on updates). A PATH at the NSIS string limit is left unchanged and the installer says to add the folder by hand. Open a new terminal after installing. The portable build has no command; call `CodePad.exe .` directly.
+- macOS: `ln -s /Applications/CodePad.app/Contents/Resources/bin/codepad /usr/local/bin/codepad` (may need `sudo`), or link it into `~/bin` / `~/.local/bin` on your PATH.
+- Linux (.deb): the package links `/usr/bin/codepad` to the app binary, which runs in the foreground. For the detached launcher run `ln -s /opt/CodePad/bin/codepad ~/.local/bin/codepad` (on most distributions `~/.local/bin` comes before `/usr/bin`). AppImage: `nohup ./CodePad-*.AppImage . >/dev/null 2>&1 &`.
+
+Windows and window size: `userData/window-state.json` keeps the size, position and maximized state of the last closed window (delete it to reset).
 
 Code signing (recommended before distribution): set `CSC_LINK` and `CSC_KEY_PASSWORD` for Windows/macOS certificates, and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for macOS notarization (read by electron-builder from the environment; never commit them).
 

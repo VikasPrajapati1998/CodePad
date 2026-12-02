@@ -40,7 +40,7 @@ body.zen #sidebar-resizer { display: none; }
 .cp-modal-dialog {
   display: flex;
   flex-direction: column;
-  min-width: 360px;
+  min-width: min(360px, 92vw);
   max-width: 92vw;
   max-height: 80vh;
   background: var(--bg-side);

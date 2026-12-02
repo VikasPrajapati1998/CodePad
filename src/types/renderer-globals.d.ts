@@ -228,6 +228,7 @@ interface CodePadEditorsApi {
 interface CodePadEventMap {
   'editor:created': [editor: monaco.editor.IStandaloneCodeEditor];
   'file:changedOnDisk': [event: CpWatchEvent];
+  /** The opened folder; '' when it was closed. */
   'folder:changed': [dirPath: string];
   'layout:changed': [];
   'session:beforeSnapshot': [];
@@ -701,6 +702,55 @@ interface CodePadLargeTabsApi {
   create(deps: CodePadLargeDeps): CodePadLargeController;
 }
 
+/** Everything the Explorer (renderer/core/explorer.ts) needs from app.ts. */
+interface CodePadExplorerDeps {
+  api: CodePadApi;
+  ui: CodePadUIApi;
+  bus: CodePadBusApi;
+  platform: CodePadAppApi['platform'];
+  /** #file-tree, the folder name element and the toolbar host of the sidebar header. */
+  tree: HTMLElement;
+  title: HTMLElement;
+  toolbar: HTMLElement;
+  setStatus(text: string): void;
+  displayName(name: string): string;
+  baseName(path: string): string;
+  openPath(filePath: string): Promise<unknown>;
+  listTabs(): CodePadTab[];
+  getActivePath(): string | null;
+  /** A tab's file got a new path (rename, move): the tab follows it. */
+  repointTab(tab: CodePadTab, newPath: string): void;
+  /** A tab's file was deleted: the tab stays open as a modified, file-less tab. */
+  markFileGone(tab: CodePadTab): void;
+  /** Runs a command by id (the empty-state buttons). */
+  execute(commandId: string): void;
+  /** Shows a folder main just created and approved as the opened folder. */
+  openFolderAt(dirPath: string): Promise<void>;
+}
+
+interface CodePadExplorerController {
+  /** Shows a folder main approved for this window as the tree root. */
+  show(dirPath: string): Promise<void>;
+  /** Back to the empty state; emits `folder:changed` with ''. */
+  clear(): void;
+  root(): string | null;
+  refresh(): Promise<void>;
+  collapseAll(): void;
+  highlightActive(): void;
+  /** The single selected folder, or null. */
+  selectedFolder(): string | null;
+  /** Prompts for a name and creates a file in `dir` (default: the selected folder or the root); opens it. */
+  newFile(dir?: string): Promise<void>;
+  /** With a folder open: prompts for a name; without: native dialog that creates and opens the folder. */
+  newFolder(): Promise<void>;
+  /** Re-reads the folder of a file that was just created outside the Explorer (no-op when it is outside the tree). */
+  refreshParentOf(filePath: string): Promise<void>;
+}
+
+interface CodePadExplorerApi {
+  create(deps: CodePadExplorerDeps): CodePadExplorerController;
+}
+
 interface CodePadStatusItem {
   /** Empty text hides the button. */
   set(text: string, options?: { title?: string; state?: string }): void;
@@ -783,6 +833,7 @@ declare var CodePadPanels: Readonly<CodePadPanelsApi>;
 declare var CodePadFeatures: Readonly<CodePadFeaturesApi>;
 declare var CodePadEditors: Readonly<CodePadEditorsApi>;
 declare var CodePadLargeTabs: Readonly<CodePadLargeTabsApi>;
+declare var CodePadExplorer: Readonly<CodePadExplorerApi>;
 
 // ---------- Version history (renderer/core/versions.ts) ----------
 

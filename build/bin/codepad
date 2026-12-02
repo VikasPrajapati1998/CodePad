@@ -1,0 +1,30 @@
+#!/bin/sh
+# CodePad command-line launcher (macOS and Linux). Usage: codepad .   codepad <folder>   codepad <file> [-n<line>]
+# Starts CodePad detached, so the terminal returns at once; relative paths resolve against the current folder,
+# which CodePad inherits. A running CodePad receives the arguments (single instance): a folder opens in a new
+# window, files open in the focused window.
+# Shipped as CodePad.app/Contents/Resources/bin/codepad (macOS) and <install dir>/bin/codepad (Linux); link it
+# into a folder on PATH, see SETUP.md.
+
+# Follow symlinks to find the real location of this script.
+self=$0
+while [ -h "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+dir=$(cd "$(dirname "$self")" && pwd -P)
+
+if [ -x "$dir/../../MacOS/CodePad" ]; then
+  exe="$dir/../../MacOS/CodePad"
+elif [ -x "$dir/../codepad" ]; then
+  exe="$dir/../codepad"
+else
+  echo "codepad: the CodePad executable was not found next to $dir" >&2
+  exit 1
+fi
+
+nohup "$exe" "$@" >/dev/null 2>&1 &
+exit 0

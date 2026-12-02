@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import * as fileAccess from './fileAccess';
+import type { AccessScope } from './fileAccess';
 import * as textCodec from './textCodec';
 import * as userStore from './userStore';
 
@@ -181,9 +181,9 @@ async function normalizeSession(
   return { tabs, lostState };
 }
 
-const approvePath = async (tabPath: string): Promise<boolean> => {
+const approvePath = async (access: AccessScope, tabPath: string): Promise<boolean> => {
   try {
-    await fileAccess.approveFile(tabPath);
+    await access.approveFile(tabPath);
     return true;
   } catch {
     return false;
@@ -191,36 +191,38 @@ const approvePath = async (tabPath: string): Promise<boolean> => {
 };
 
 /**
- * Persists the open tabs (including unsaved text and document edits) and the workspace folder.
- * Only paths the user already granted access to are stored, so a restart cannot widen access.
+ * Persists the open tabs (including unsaved text and document edits) and the workspace folder of one window.
+ * Only paths that window was already granted are stored, so a restart cannot widen access.
+ * @param access The allow-list of the window the snapshot comes from.
  * @returns Indexes of tabs whose unsaved document state could not be stored.
  */
-async function save(session: unknown): Promise<number[]> {
-  const { lostState, ...clean } = await normalizeSession(session, fileAccess.isAllowed);
+async function save(access: AccessScope, session: unknown): Promise<number[]> {
+  const { lostState, ...clean } = await normalizeSession(session, access.isAllowed);
   await userStore.writeJson(
     SESSION_FILE,
-    { version: 1, root: fileAccess.getApprovedRoot(), ...clean },
+    { version: 1, root: access.getApprovedRoot(), ...clean },
     { signed: true, maxBytes: SESSION_MAX_BYTES },
   );
   return lostState;
 }
 
 /**
- * Turns stored session data into a restorable session, re-granting access to its files and folder only when the
- * signature was valid; otherwise paths and the folder are dropped and just untitled text survives.
+ * Turns stored session data into a restorable session, re-granting access to its files and folder (in the given
+ * window's allow-list) only when the signature was valid; otherwise paths and the folder are dropped and just
+ * untitled text survives.
  */
-async function reapprove(raw: unknown, integrityState: 'ok' | 'failed'): Promise<CpSessionRestore> {
+async function reapprove(access: AccessScope, raw: unknown, integrityState: 'ok' | 'failed'): Promise<CpSessionRestore> {
   const trusted = integrityState === 'ok';
   const { lostState: _lostState, ...session } = await normalizeSession(
     raw,
-    async (tabPath) => trusted && (await approvePath(tabPath)),
+    async (tabPath) => trusted && (await approvePath(access, tabPath)),
   );
   let root: string | null = null;
   const savedRoot = (raw as JsonObject).root;
   if (trusted && typeof savedRoot === 'string') {
     try {
-      await fileAccess.approveRoot(savedRoot, { fromSession: true });
-      root = fileAccess.getApprovedRoot();
+      await access.approveRoot(savedRoot, { fromSession: true });
+      root = access.getApprovedRoot();
     } catch {
       // The folder was moved or deleted: restore the tabs without it.
     }
@@ -229,10 +231,10 @@ async function reapprove(raw: unknown, integrityState: 'ok' | 'failed'): Promise
 }
 
 /**
- * Reads the saved session and re-grants access to the files and folder it lists.
+ * Reads the saved session and re-grants access to the files and folder it lists in the window's allow-list.
  * @returns null when none was saved.
  */
-async function load(): Promise<CpSessionRestore | null> {
+async function load(access: AccessScope): Promise<CpSessionRestore | null> {
   const { data, integrity } = await userStore.readJson(SESSION_FILE, { signed: true, maxBytes: SESSION_MAX_BYTES });
   if (integrity === 'none') {
     return null;
@@ -240,7 +242,7 @@ async function load(): Promise<CpSessionRestore | null> {
   if (!data) {
     throw new Error('The saved session file is corrupted.');
   }
-  return reapprove(data, integrity);
+  return reapprove(access, data, integrity);
 }
 
 // ---------- Named sessions ----------
@@ -274,8 +276,8 @@ async function listNamed(): Promise<CpNamedSession[]> {
   return out.sort((a, b) => b.savedAt - a.savedAt);
 }
 
-/** Saves a snapshot under a display name (same name overwrites); returns the generated id. */
-async function saveNamed(name: unknown, session: unknown): Promise<{ id: string }> {
+/** Saves a window's snapshot under a display name (same name overwrites); returns the generated id. */
+async function saveNamed(access: AccessScope, name: unknown, session: unknown): Promise<{ id: string }> {
   const clean = userStore.cleanText(typeof name === 'string' ? name : '', MAX_SESSION_NAME);
   if (!clean) {
     throw new Error('A session needs a name.');
@@ -285,17 +287,17 @@ async function saveNamed(name: unknown, session: unknown): Promise<{ id: string 
     throw new Error('Too many saved sessions. Delete one first.');
   }
   const id = existing ? existing.id : crypto.randomBytes(8).toString('hex');
-  const { lostState: _lostState, ...stored } = await normalizeSession(session, fileAccess.isAllowed);
+  const { lostState: _lostState, ...stored } = await normalizeSession(session, access.isAllowed);
   await userStore.writeJson(
     namedFile(id),
-    { version: 1, name: clean, savedAt: Date.now(), session: { root: fileAccess.getApprovedRoot(), ...stored } },
+    { version: 1, name: clean, savedAt: Date.now(), session: { root: access.getApprovedRoot(), ...stored } },
     { signed: true, maxBytes: SESSION_MAX_BYTES },
   );
   return { id };
 }
 
-/** Loads a named session like `load` does; null when it does not exist. */
-async function loadNamed(id: unknown): Promise<CpSessionRestore | null> {
+/** Loads a named session into a window like `load` does; null when it does not exist. */
+async function loadNamed(access: AccessScope, id: unknown): Promise<CpSessionRestore | null> {
   assertSessionId(id);
   const { data, integrity } = await userStore.readJson(namedFile(id), { signed: true, maxBytes: SESSION_MAX_BYTES });
   if (integrity === 'none') {
@@ -304,7 +306,7 @@ async function loadNamed(id: unknown): Promise<CpSessionRestore | null> {
   if (!data || !data.session) {
     throw new Error('The saved session file is corrupted.');
   }
-  return reapprove(data.session, integrity);
+  return reapprove(access, data.session, integrity);
 }
 
 async function deleteNamed(id: unknown): Promise<void> {

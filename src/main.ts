@@ -1,11 +1,13 @@
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
-import type { FileFilter, IpcMainInvokeEvent, WebContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, screen, session, shell } from 'electron';
+import type { FileFilter, IpcMainEvent, IpcMainInvokeEvent, MessageBoxOptions, Rectangle, WebContents } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import * as chatFiles from './chatFiles';
 import { createGrammarService } from './grammarOnline';
 import { errorCode, errorMessage } from './errorUtils';
 import * as fileAccess from './fileAccess';
+import * as fileTransfer from './fileTransfer';
+import type { AccessScope } from './fileAccess';
 import type { FileWatcher } from './fileWatcher';
 import { createLargeFiles } from './largeFile';
 import * as menuBuilder from './menuBuilder';
@@ -28,8 +30,44 @@ const findInFiles = optionalRequire<typeof import('./findInFiles')>('./findInFil
 const fileWatcher = optionalRequire<typeof import('./fileWatcher')>('./fileWatcher');
 const aiIpc = optionalRequire<typeof import('./aiIpc')>('./aiIpc');
 const spellcheck = optionalRequire<typeof import('./spellcheck')>('./spellcheck');
+
+/** Paths from the command line, a second instance, Finder or a drop, with the optional `-n` line and a folder. */
+interface OpenRequest {
+  /** Files already approved in the target window's allow-list. */
+  paths: string[];
+  line?: number;
+  /** A folder to make the window's workspace; approved only right before it is sent (see `deliverOpen`). */
+  folder?: string;
+}
+
+/**
+ * Everything main keeps for one app window. The registry key and `id` are its webContents id, which is also the
+ * owner id of its large files, Find in Files search and AI jobs. Windows share settings, recent files, macros and
+ * named sessions, but never their allow-lists: a file or folder approved in one window is not reachable from another.
+ */
+interface AppWindow {
+  readonly id: number;
+  readonly window: BrowserWindow;
+  /** This window's allow-list: the files and the folder the user chose in this window. */
+  readonly access: AccessScope;
+  /** Watches the files open in this window for "changed on disk" (null when fileWatcher.js is missing). */
+  readonly watcher: FileWatcher | null;
+  /** The first window of the process: it restores session.json and is the only window that writes it. */
+  readonly ownsSession: boolean;
+  closeRequested: boolean;
+  closeApproved: boolean;
+  rendererReady: boolean;
+  /** What arrived before the renderer finished restoring; sent on `app:ready`. */
+  pendingOpen: OpenRequest | null;
+}
+
+/** Every open app window, by webContents id. */
+const windows = new Map<number, AppWindow>();
+/** The app window that had the focus last (target of menu commands while no window has the focus). */
+let lastFocusedId: number | null = null;
+
 const grammarService = createGrammarService(async (host, characters) => {
-  const { response } = await dialog.showMessageBox(appWindow(), {
+  const { response } = await showMessageBox(focusedWindow(), {
     type: 'question',
     buttons: ['Cancel', 'Send'],
     defaultId: 0,
@@ -42,9 +80,15 @@ const grammarService = createGrammarService(async (host, characters) => {
 
 /** Sessions of the large-file reader (opaque handles bound to the window that opened them). */
 const largeFiles = createLargeFiles({
-  resolveAllowed: fileAccess.resolveAllowed,
+  resolveAllowed: async (owner, p) => {
+    const target = windows.get(owner);
+    if (!target) {
+      throw new Error('The window that opened this file is closed.');
+    }
+    return target.access.resolveAllowed(p);
+  },
   isSameFile: fileAccess.isSameFile,
-  send: (event) => send('large:event', event),
+  send: (owner, event) => sendToId(owner, 'large:event', event),
   fallbackEncoding: () => settingsStore.get()['files.fallbackEncoding'],
 });
 
@@ -54,17 +98,11 @@ type AiComposition = ReturnType<typeof import('./aiIpc').registerAiIpc>;
 /** A handler for a channel that is not part of the typed contract (the ai:* stubs and the AI composition root). */
 type UntypedHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
-/** The handler of one invoke channel, typed by CpIpcChannels. */
+/** The handler of one invoke channel, typed by CpIpcChannels; it receives the (already checked) calling window. */
 type ChannelHandler<C extends keyof CpIpcChannels> = (
-  event: IpcMainInvokeEvent,
+  target: AppWindow,
   ...args: CpIpcChannels[C]['args']
 ) => CpIpcChannels[C]['result'] | Promise<CpIpcChannels[C]['result']>;
-
-/** Paths from the command line or a second instance, with the optional `-n` line. */
-interface OpenRequest {
-  paths: string[];
-  line?: number;
-}
 
 // `--install-model [--silent]` (run by the Windows installer) only downloads the AI model and exits.
 const INSTALL_MODE = process.argv.includes('--install-model');
@@ -83,24 +121,38 @@ const AI_DISPOSE_TIMEOUT_MS = 5000;
 const AI_UNAVAILABLE = Object.freeze({ ok: false, code: 'unavailable', message: 'The AI features are not available in this build.' });
 
 const MAX_DIALOG_NAME = 60;
+/** Most open-tab files `folder:close` keeps approved. */
+const MAX_KEEP_PATHS = 2000;
 const MAX_SAVE_FILTERS = 6;
 const DOCUMENT_EXTENSIONS = ['docx', 'xlsx', 'xls', 'ods', 'csv', 'tsv', 'pdf'];
 
-let mainWindow: BrowserWindow | null = null;
-let closeRequested = false;
-let closeApproved = false;
-let rendererReady = false;
+/**
+ * No fixed minimum layout: a window may shrink until little more than the title bar with the OS minimise, maximise
+ * and close buttons (and the menu bar) is left; the page clips instead of scrolling. The OS raises these values to
+ * its own minimum where it has one (Windows keeps room for the caption buttons).
+ */
+const MIN_WINDOW_WIDTH = 150;
+const MIN_WINDOW_HEIGHT = 50;
+const DEFAULT_WINDOW_WIDTH = 1280;
+const DEFAULT_WINDOW_HEIGHT = 800;
+/** A new window opens this far right and down of the focused one. */
+const CASCADE_OFFSET = 28;
+/** How much of a restored window must lie on a display: enough of the title bar to grab it. */
+const MIN_VISIBLE_WIDTH = 100;
+const MIN_VISIBLE_HEIGHT = 30;
+
 let skipSession = false;
-let watcher: FileWatcher | null = null;
 /** The AI composition root from aiIpc.ts, or null when the module is missing or failed to register. */
 let ai: AiComposition | null = null;
 let aiDisposed = false;
 let aiDisposing = false;
-/** Paths from the command line or a second instance that arrived before the renderer finished restoring. */
-let pendingOpen: OpenRequest | null = null;
+/** Size, position and maximized flag of the last window that closed (userData/window-state.json). */
+let savedWindowState: userStore.WindowState | null = null;
 /** macOS `open-file` paths received while the app was still starting, and whether startup finished. */
 let macLaunchFiles: string[] = [];
 let appStarted = false;
+/** Settles when startup finished; requests from other launches wait for it before they create windows. */
+let startup: Promise<void> = Promise.resolve();
 
 const CLIPBOARD_PERMISSIONS = new Set<string>(['clipboard-read', 'clipboard-sanitized-write']);
 const MAX_ENCODING_CHECK_CHARS = 64 * 1024 * 1024;
@@ -118,11 +170,204 @@ const APP_CSP =
 let lastExternalLinkAt = 0;
 let externalLinkPromptOpen = false;
 
-function send(channel: string, ...args: unknown[]): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, ...args);
+// ---------- Window registry ----------
+
+/** Sends an event to one app window (nothing when it is already destroyed). */
+function sendTo(target: AppWindow, channel: string, ...args: unknown[]): void {
+  if (!target.window.isDestroyed()) {
+    target.window.webContents.send(channel, ...args);
   }
 }
+
+/** Sends an event to the app window with this webContents id, if it is still open. */
+function sendToId(id: number, channel: string, ...args: unknown[]): void {
+  const target = windows.get(id);
+  if (target) {
+    sendTo(target, channel, ...args);
+  }
+}
+
+/** Sends an event to every app window. */
+function broadcast(channel: string, ...args: unknown[]): void {
+  windows.forEach((target) => sendTo(target, channel, ...args));
+}
+
+/** The focused app window, else the one focused last, else any; null when no window is open. */
+function focusedWindow(): AppWindow | null {
+  const focused = BrowserWindow.getFocusedWindow();
+  const current = focused && !focused.isDestroyed() ? windows.get(focused.webContents.id) : undefined;
+  if (current) {
+    return current;
+  }
+  const last = lastFocusedId === null ? undefined : windows.get(lastFocusedId);
+  return last ?? [...windows.values()][0] ?? null;
+}
+
+/** A native message box, modal to the window when there is one. */
+function showMessageBox(parent: AppWindow | null, options: MessageBoxOptions): Promise<Electron.MessageBoxReturnValue> {
+  return parent && !parent.window.isDestroyed() ? dialog.showMessageBox(parent.window, options) : dialog.showMessageBox(options);
+}
+
+/** The registered app window whose main frame sent an IPC message, or null for any other sender or frame. */
+function senderWindow(event: IpcMainEvent | IpcMainInvokeEvent): AppWindow | null {
+  const target = windows.get(event.sender.id);
+  if (!target || target.window.isDestroyed() || event.senderFrame !== target.window.webContents.mainFrame) {
+    return null;
+  }
+  return target;
+}
+
+/** Brings a window to the front (restored from the taskbar/dock when minimized). */
+function revealWindow(target: AppWindow): void {
+  if (target.window.isMinimized()) {
+    target.window.restore();
+  }
+  target.window.focus();
+}
+
+/** True when enough of the rectangle lies on a display's work area to grab the window by its title bar. */
+function isReachable(bounds: Rectangle): boolean {
+  return screen.getAllDisplays().some(({ workArea }) => {
+    const visibleWidth = Math.min(bounds.x + bounds.width, workArea.x + workArea.width) - Math.max(bounds.x, workArea.x);
+    const titleOnScreen = bounds.y >= workArea.y && bounds.y <= workArea.y + workArea.height - MIN_VISIBLE_HEIGHT;
+    return visibleWidth >= Math.min(MIN_VISIBLE_WIDTH, bounds.width) && titleOnScreen;
+  });
+}
+
+/**
+ * Where a new window opens: cascaded from the focused window when there is one, else the stored state of the last
+ * window that closed (when it is still on a display), else the default size centred on the primary display.
+ */
+function initialPlacement(): { bounds: Rectangle | { width: number; height: number }; maximized: boolean } {
+  const reference = windows.size > 0 ? focusedWindow() : null;
+  if (reference && !reference.window.isDestroyed()) {
+    const base = reference.window.getNormalBounds();
+    const cascaded = { ...base, x: base.x + CASCADE_OFFSET, y: base.y + CASCADE_OFFSET };
+    return { bounds: isReachable(cascaded) ? cascaded : base, maximized: false };
+  }
+  if (savedWindowState) {
+    const { maximized, ...bounds } = savedWindowState;
+    if (isReachable(bounds)) {
+      return { bounds, maximized };
+    }
+  }
+  const { workArea } = screen.getPrimaryDisplay();
+  return {
+    bounds: { width: Math.min(DEFAULT_WINDOW_WIDTH, workArea.width), height: Math.min(DEFAULT_WINDOW_HEIGHT, workArea.height) },
+    maximized: savedWindowState !== null && savedWindowState.maximized,
+  };
+}
+
+/** Stores the size, position and maximized flag of a closing window; the last window to close wins. */
+function rememberWindowState(window: BrowserWindow): void {
+  const { x, y, width, height } = window.getNormalBounds();
+  savedWindowState = {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.max(MIN_WINDOW_WIDTH, Math.round(width)),
+    height: Math.max(MIN_WINDOW_HEIGHT, Math.round(height)),
+    maximized: window.isMaximized(),
+  };
+  userStore.windowState
+    .set(savedWindowState)
+    .catch((error: unknown) => console.error(`Could not store the window size: ${errorMessage(error)}`));
+}
+
+/**
+ * Opens a new app window with its own, empty allow-list. Only the first window of the process owns the session.
+ * @param ownsSession True for the startup window (restores session.json and keeps writing it).
+ */
+function createAppWindow({ ownsSession = false }: { ownsSession?: boolean } = {}): AppWindow {
+  const placement = initialPlacement();
+  const window = new BrowserWindow({
+    ...placement.bounds,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
+    backgroundColor: '#1e1e1e',
+    title: 'CodePad',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      devTools: !app.isPackaged,
+    },
+  });
+  if (placement.maximized) {
+    window.maximize();
+  }
+  const contents = window.webContents;
+  const id = contents.id;
+  const access = fileAccess.createAccessScope();
+  const target: AppWindow = {
+    id,
+    window,
+    access,
+    watcher: fileWatcher
+      ? fileWatcher.createWatcher({
+          resolveAllowed: access.resolveAllowed,
+          onEvent: (watchEvent) => sendToId(id, 'watch:event', watchEvent),
+        })
+      : null,
+    ownsSession,
+    closeRequested: false,
+    closeApproved: false,
+    rendererReady: false,
+    pendingOpen: null,
+  };
+  windows.set(id, target);
+  lastFocusedId = id;
+
+  window.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+
+  // A reload, crash or destruction of the renderer drops every large file it had open.
+  const closeLarge = (): void => {
+    largeFiles.closeOwner(id).catch((error: unknown) => console.error(`Could not close large files: ${errorMessage(error)}`));
+  };
+  contents.on('render-process-gone', closeLarge);
+  contents.on('destroyed', closeLarge);
+  contents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) {
+      closeLarge();
+    }
+  });
+
+  window.on('focus', () => {
+    lastFocusedId = id;
+  });
+
+  window.on('close', (event) => {
+    if (target.closeApproved) {
+      target.closeApproved = false;
+      target.closeRequested = false;
+      rememberWindowState(window);
+      return;
+    }
+    event.preventDefault();
+    target.closeRequested = true;
+    sendTo(target, 'request-close');
+  });
+
+  window.on('closed', () => {
+    windows.delete(id);
+    if (lastFocusedId === id) {
+      lastFocusedId = null;
+    }
+    if (target.watcher) {
+      target.watcher.dispose();
+    }
+    if (findInFiles) {
+      findInFiles.cancelOwner(id);
+    }
+    if (ai) {
+      ai.onWindowClosed(id);
+    }
+  });
+  return target;
+}
+
+// ---------- Settings, menu, opening paths ----------
 
 /** Logger handed to the AI modules; they log codes and messages only, never prompts, outputs or file names. */
 const aiLog = Object.freeze({
@@ -138,9 +383,10 @@ function aiSettingsView(): SettingsValues {
   return { ...values, 'ai.autoDownload': values['ai.autoDownload'] && values['ai.setupPrompted'] };
 }
 
-/** Runs after every validated settings patch: refreshes the native menu and tells the AI modules. */
+/** Runs after every validated settings patch: refreshes the native menu, every window's copy and the AI modules. */
 function onSettingsChanged(): void {
   rebuildMenu();
+  broadcast('settings:changed', settingsStore.get());
   if (ai) {
     ai.onSettingsChanged(aiSettingsView());
   }
@@ -153,22 +399,33 @@ function rebuildMenu(): void {
     keybindings: values.keybindings,
     values,
     recent: userStore.recent.list(),
-    sendCommand: (id) => send('command', { id }),
-    openRecent: (index) =>
-      approveRecentAt(index)
-        .then((real) => openPaths([real]))
-        .catch((error: unknown) => dialog.showErrorBox('Open Recent', errorMessage(error))),
+    // The menu is shared by all windows: a command goes to the focused window only.
+    sendCommand: (id) => {
+      const target = focusedWindow();
+      if (target) {
+        sendTo(target, 'command', { id });
+      }
+    },
+    openRecent: (index) => {
+      const target = focusedWindow();
+      if (!target) {
+        return;
+      }
+      approveRecentAt(target.access, index)
+        .then((real) => openIn(target, { paths: [real] }))
+        .catch((error: unknown) => dialog.showErrorBox('Open Recent', errorMessage(error)));
+    },
   });
 }
 
-/** Approves the file at a position of main's own recent list (never a renderer-supplied path). */
-async function approveRecentAt(index: number): Promise<string> {
+/** Approves, in one window's allow-list, the file at a position of main's own recent list (never a renderer path). */
+async function approveRecentAt(access: AccessScope, index: number): Promise<string> {
   const item = Number.isInteger(index) ? userStore.recent.list()[index] : undefined;
   if (!item) {
     throw new Error('That recent file is no longer in the list.');
   }
-  const real = await fileAccess.approveFile(item.path);
-  if (!(await fileAccess.statFile(real)).exists) {
+  const real = await access.approveFile(item.path);
+  if (!(await access.statFile(real)).exists) {
     await userStore.recent.remove(item.path);
     rebuildMenu();
     throw new Error(`${item.name} no longer exists.`);
@@ -176,22 +433,48 @@ async function approveRecentAt(index: number): Promise<string> {
   return real;
 }
 
-/** Sends already-approved paths to the renderer, or queues them until it finished restoring the session. */
-function openPaths(paths: string[], line?: number): void {
-  if (paths.length === 0) {
+/** Sends a request to a window: its folder is approved in the window's allow-list first (a failure is reported). */
+async function deliverOpen(target: AppWindow, request: OpenRequest): Promise<void> {
+  let folder: string | undefined;
+  if (request.folder !== undefined) {
+    try {
+      await target.access.approveRoot(request.folder);
+      folder = request.folder;
+    } catch (error) {
+      await showMessageBox(target, {
+        type: 'warning',
+        buttons: ['OK'],
+        message: `Could not open the folder ${sanitizeForDialog(path.basename(request.folder))}.`,
+        detail: errorMessage(error),
+      });
+    }
+  }
+  if (folder !== undefined || request.paths.length > 0) {
+    sendTo(target, 'open-paths', { paths: request.paths, line: request.line, folder });
+  }
+}
+
+/**
+ * Opens approved files (and a folder) in a window, or queues them until the window finished restoring. The folder
+ * is approved only when it is sent, so the session restore of the window cannot replace it afterwards.
+ */
+function openIn(target: AppWindow, request: OpenRequest): void {
+  if (request.paths.length === 0 && request.folder === undefined) {
     return;
   }
-  if (!rendererReady) {
-    pendingOpen = {
-      paths: [...(pendingOpen ? pendingOpen.paths : []), ...paths],
-      line: pendingOpen ? pendingOpen.line : line,
+  if (!target.rendererReady) {
+    const queued = target.pendingOpen;
+    target.pendingOpen = {
+      paths: [...(queued ? queued.paths : []), ...request.paths],
+      line: queued ? queued.line : request.line,
+      folder: request.folder ?? queued?.folder,
     };
     return;
   }
-  send('open-paths', { paths, line });
+  deliverOpen(target, request).catch((error: unknown) => console.error(`Could not open the paths: ${errorMessage(error)}`));
 }
 
-/** Splits command-line arguments into files, `-n<line>` and `-nosession`. */
+/** Splits command-line arguments into paths (resolved against `cwd`), `-n<line>` and `-nosession`. */
 function parseArgs(args: string[], cwd: string): { paths: string[]; line: number | undefined; noSession: boolean } {
   const parsed: { paths: string[]; line: number | undefined; noSession: boolean } = {
     paths: [],
@@ -210,13 +493,28 @@ function parseArgs(args: string[], cwd: string): { paths: string[]; line: number
   return parsed;
 }
 
-/** Approves the existing regular files named on a command line; others are skipped. */
-async function approveCommandLinePaths(paths: string[]): Promise<string[]> {
+/** Sorts launch paths into existing folders and files (unusable or missing paths are dropped). */
+async function splitLaunchPaths(paths: string[]): Promise<{ folders: string[]; files: string[] }> {
+  const folders: string[] = [];
+  const files: string[] = [];
+  for (const candidate of paths) {
+    const kind = await fileAccess.pathKind(candidate);
+    if (kind === 'directory') {
+      folders.push(candidate);
+    } else if (kind === 'file') {
+      files.push(candidate);
+    }
+  }
+  return { folders, files };
+}
+
+/** Approves the existing regular files named on a command line in one window's allow-list; others are skipped. */
+async function approveCommandLinePaths(access: AccessScope, paths: string[]): Promise<string[]> {
   const existing: string[] = [];
   for (const candidate of paths) {
     try {
-      const real = await fileAccess.approveFile(candidate);
-      if ((await fileAccess.statFile(real)).exists) {
+      const real = await access.approveFile(candidate);
+      if ((await access.statFile(real)).exists) {
         existing.push(real);
       }
     } catch {
@@ -226,31 +524,60 @@ async function approveCommandLinePaths(paths: string[]): Promise<string[]> {
   return existing;
 }
 
-/** Asks the user before files named by another CodePad launch are approved; true when there is nothing to ask. */
-async function confirmSecondInstanceOpen(paths: string[]): Promise<boolean> {
+/** Asks the user before files or folders named by another launch (second instance, Finder) are opened. */
+async function confirmOtherLaunch(paths: string[], parent: AppWindow | null): Promise<boolean> {
   if (paths.length === 0) {
     return true;
   }
   const listed = paths.slice(0, MAX_CONFIRM_FILES).map((item) => sanitizeForDialog(item, MAX_DIALOG_URL));
   const more = paths.length > MAX_CONFIRM_FILES ? `\n…and ${paths.length - MAX_CONFIRM_FILES} more` : '';
-  const options = {
-    type: 'question' as const,
+  const { response } = await showMessageBox(parent, {
+    type: 'question',
     buttons: ['Open', 'Cancel'],
     defaultId: 1,
     cancelId: 1,
-    message: 'Another CodePad launch asks to open these files.',
+    message: 'Another CodePad launch asks to open these files or folders.',
     detail: `${listed.join('\n')}${more}`,
-  };
-  const { response } = mainWindow ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
+  });
   return response === 0;
 }
 
-/** Only the app's own window may use the clipboard; every other permission is denied. */
+/**
+ * Handles `codepad <paths>` from another launch (second instance, macOS Finder), like VS Code's `code`:
+ * a folder opens in a new window (with the files of the same launch), files alone open in the focused window,
+ * nothing at all brings the focused window to the front. Only the first folder is used. Everything is confirmed
+ * by the user first, because the request comes from another process.
+ */
+async function openFromOtherLaunch(paths: string[], line?: number): Promise<void> {
+  const { folders, files } = await splitLaunchPaths(paths);
+  const folder = folders.length > 0 ? folders[0] : undefined;
+  const current = focusedWindow();
+  if (folder === undefined && files.length === 0) {
+    if (current) {
+      revealWindow(current);
+    } else {
+      createAppWindow();
+    }
+    return;
+  }
+  if (!(await confirmOtherLaunch(folder === undefined ? files : [folder, ...files], current))) {
+    return;
+  }
+  const target = folder !== undefined || !current ? createAppWindow() : current;
+  revealWindow(target);
+  openIn(target, { paths: await approveCommandLinePaths(target.access, files), line, folder });
+}
+
+// ---------- Hardening ----------
+
+/** Only the app's own windows may use the clipboard; every other permission is denied. */
 function isAppClipboardRequest(webContents: WebContents | null, permission: string, url: string | undefined): boolean {
+  const target = webContents ? windows.get(webContents.id) : undefined;
   return (
     CLIPBOARD_PERMISSIONS.has(permission) &&
-    mainWindow !== null &&
-    webContents === mainWindow.webContents &&
+    target !== undefined &&
+    !target.window.isDestroyed() &&
+    webContents === target.window.webContents &&
     typeof url === 'string' &&
     url.startsWith('file://')
   );
@@ -291,8 +618,8 @@ function parseExternalUrl(url: string): URL | null {
   }
 }
 
-/** Opens a link from the renderer only after the user confirmed the full address in a native dialog. */
-async function openExternalWithConsent(url: string): Promise<void> {
+/** Opens a link from a renderer only after the user confirmed the full address in a native dialog. */
+async function openExternalWithConsent(url: string, parent: AppWindow | null): Promise<void> {
   const parsed = parseExternalUrl(url);
   const now = Date.now();
   if (!parsed || externalLinkPromptOpen || now - lastExternalLinkAt < EXTERNAL_LINK_MIN_INTERVAL_MS) {
@@ -301,15 +628,14 @@ async function openExternalWithConsent(url: string): Promise<void> {
   lastExternalLinkAt = now;
   externalLinkPromptOpen = true;
   try {
-    const options = {
-      type: 'question' as const,
+    const { response } = await showMessageBox(parent, {
+      type: 'question',
       buttons: ['Open', 'Cancel'],
       defaultId: 1,
       cancelId: 1,
       message: 'Open this link?',
       detail: sanitizeForDialog(parsed.href, MAX_DIALOG_URL),
-    };
-    const { response } = mainWindow ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
+    });
     if (response === 0) {
       await shell.openExternal(parsed.href);
     }
@@ -322,69 +648,15 @@ async function openExternalWithConsent(url: string): Promise<void> {
 
 function hardenWebContents(contents: WebContents): void {
   contents.setWindowOpenHandler(({ url }) => {
-    openExternalWithConsent(url).catch((error: unknown) => console.error(`Could not open the link: ${errorMessage(error)}`));
+    openExternalWithConsent(url, windows.get(contents.id) ?? null).catch((error: unknown) =>
+      console.error(`Could not open the link: ${errorMessage(error)}`),
+    );
     return { action: 'deny' };
   });
   contents.on('will-navigate', (event) => event.preventDefault());
   contents.on('will-frame-navigate', (event) => event.preventDefault());
   contents.on('will-redirect', (event) => event.preventDefault());
   contents.on('will-attach-webview', (event) => event.preventDefault());
-}
-
-function createWindow(): void {
-  mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
-    minWidth: 640,
-    minHeight: 400,
-    backgroundColor: '#1e1e1e',
-    title: 'CodePad',
-    icon: path.join(__dirname, 'assets', 'icon.png'),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      devTools: !app.isPackaged,
-    },
-  });
-
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-
-  // A reload, crash or destruction of the renderer drops every large file it had open.
-  const contents = mainWindow.webContents;
-  const closeLarge = (): void => {
-    largeFiles.closeOwner(contents.id).catch((error: unknown) => console.error(`Could not close large files: ${errorMessage(error)}`));
-  };
-  contents.on('render-process-gone', closeLarge);
-  contents.on('destroyed', closeLarge);
-  contents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-    if (isMainFrame) {
-      closeLarge();
-    }
-  });
-
-  mainWindow.on('close', (event) => {
-    if (closeApproved) {
-      closeApproved = false;
-      closeRequested = false;
-      return;
-    }
-    event.preventDefault();
-    closeRequested = true;
-    send('request-close');
-  });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-    rendererReady = false;
-    if (findInFiles) {
-      findInFiles.cancelAll();
-    }
-    if (ai) {
-      ai.onWindowClosed();
-    }
-  });
 }
 
 /** Removes control/bidi characters and truncates a name before it is shown in a native dialog. */
@@ -420,32 +692,34 @@ function sanitizeSaveOptions(options: unknown): { filters: FileFilter[] | undefi
   };
 }
 
-/** Registers an IPC handler that only answers the app's own main frame. */
+// ---------- IPC ----------
+
+/** The calling app window; throws for any sender that is not the main frame of a registered window. */
+function requireSender(event: IpcMainInvokeEvent, channel: string): AppWindow {
+  const target = senderWindow(event);
+  if (!target) {
+    throw new Error(`Rejected IPC call to ${channel} from an untrusted frame.`);
+  }
+  return target;
+}
+
+/** Registers an IPC handler that only answers the main frame of an app window (the AI modules use `event.sender.id`). */
 function handleUntyped(channel: string, handler: UntypedHandler): void {
   ipcMain.handle(channel, (event, ...args: unknown[]) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
-      throw new Error(`Rejected IPC call to ${channel} from an untrusted frame.`);
-    }
+    requireSender(event, channel);
     return handler(event, ...args);
   });
 }
 
-/** Registers a channel of the typed contract (CpIpcChannels) behind the same sender check. */
+/** Registers a channel of the typed contract (CpIpcChannels) behind the same sender check; the handler gets the window. */
 function handle<C extends keyof CpIpcChannels>(channel: C, handler: ChannelHandler<C>): void {
-  handleUntyped(channel, handler as UntypedHandler);
-}
-
-/** The main window; `handle()` has already checked that it exists whenever a handler runs. */
-function appWindow(): BrowserWindow {
-  if (!mainWindow) {
-    throw new Error('The main window is not available.');
-  }
-  return mainWindow;
+  const untyped = handler as (target: AppWindow, ...args: unknown[]) => unknown;
+  ipcMain.handle(channel, (event, ...args: unknown[]) => untyped(requireSender(event, channel), ...args));
 }
 
 function registerIpc(): void {
-  handle('dialog:openFiles', async () => {
-    const result = await dialog.showOpenDialog(appWindow(), {
+  handle('dialog:openFiles', async (target) => {
+    const result = await dialog.showOpenDialog(target.window, {
       properties: ['openFile', 'multiSelections'],
       filters: [
         { name: 'All Files', extensions: ['*'] },
@@ -458,7 +732,7 @@ function registerIpc(): void {
     const approved = [];
     for (const filePath of result.filePaths) {
       try {
-        await fileAccess.approveFile(filePath);
+        await target.access.approveFile(filePath);
         approved.push(filePath);
       } catch {
         // Unusable path (e.g. UNC): skip it.
@@ -467,19 +741,19 @@ function registerIpc(): void {
     return approved;
   });
 
-  handle('dialog:openFolder', async () => {
-    const result = await dialog.showOpenDialog(appWindow(), { properties: ['openDirectory'] });
+  handle('dialog:openFolder', async (target) => {
+    const result = await dialog.showOpenDialog(target.window, { properties: ['openDirectory'] });
     if (result.canceled) {
       return null;
     }
-    await fileAccess.approveRoot(result.filePaths[0]);
+    await target.access.approveRoot(result.filePaths[0]);
     return result.filePaths[0];
   });
 
-  handle('dialog:saveAs', async (_event, defaultPath, options) => {
+  handle('dialog:saveAs', async (target, defaultPath, options) => {
     const { filters, avoidPath } = sanitizeSaveOptions(options);
     for (;;) {
-      const result = await dialog.showSaveDialog(appWindow(), {
+      const result = await dialog.showSaveDialog(target.window, {
         defaultPath: typeof defaultPath === 'string' ? defaultPath : undefined,
         filters,
       });
@@ -487,7 +761,7 @@ function registerIpc(): void {
         return null;
       }
       if (avoidPath && (await fileAccess.isSameFile(result.filePath, avoidPath))) {
-        await dialog.showMessageBox(appWindow(), {
+        await dialog.showMessageBox(target.window, {
           type: 'info',
           buttons: ['OK'],
           message: 'Choose a different file name.',
@@ -495,13 +769,13 @@ function registerIpc(): void {
         });
         continue;
       }
-      await fileAccess.approveFile(result.filePath);
+      await target.access.approveFile(result.filePath);
       return result.filePath;
     }
   });
 
-  handle('dialog:confirmClose', async (_event, name, kind) => {
-    const { response } = await dialog.showMessageBox(appWindow(), {
+  handle('dialog:confirmClose', async (target, name, kind) => {
+    const { response } = await dialog.showMessageBox(target.window, {
       type: 'warning',
       buttons: ['Save', "Don't Save", 'Cancel'],
       defaultId: 0,
@@ -515,61 +789,100 @@ function registerIpc(): void {
     return response;
   });
 
-  handle('fs:read', (_event, filePath, options) =>
-    fileAccess.readTextFile(filePath, {
+  handle('fs:read', (target, filePath, options) =>
+    target.access.readTextFile(filePath, {
       encoding: options && typeof options.encoding === 'string' ? options.encoding : null,
       fallback: settingsStore.get()['files.fallbackEncoding'],
     }),
   );
-  handle('fs:readBinary', (_event, filePath) => fileAccess.readBinaryFile(filePath));
-  handle('fs:writeBinary', (_event, filePath, bytes) => {
+  handle('fs:readBinary', (target, filePath) => target.access.readBinaryFile(filePath));
+  handle('fs:writeBinary', (target, filePath, bytes) => {
     if (!ArrayBuffer.isView(bytes) && !(bytes instanceof ArrayBuffer)) {
       throw new Error('Invalid file data.');
     }
     const buffer = ArrayBuffer.isView(bytes)
       ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       : Buffer.from(bytes);
-    return fileAccess.writeBinaryFile(filePath, buffer);
+    return target.access.writeBinaryFile(filePath, buffer);
   });
-  handle('fs:write', (_event, filePath, content, encoding, options) =>
-    fileAccess.writeTextFile(filePath, content, typeof encoding === 'string' ? encoding : 'utf8', {
+  handle('fs:write', (target, filePath, content, encoding, options) =>
+    target.access.writeTextFile(filePath, content, typeof encoding === 'string' ? encoding : 'utf8', {
       allowLossy: options?.allowLossy === true,
     }),
   );
-  handle('fs:readDir', (_event, dirPath) => fileAccess.readDirectory(dirPath));
-  handle('fs:stat', (_event, filePath) => fileAccess.statFile(filePath));
-  handle('fs:isSameFile', (_event, approvedPath, otherPath) => fileAccess.isSameApprovedFile(approvedPath, otherPath));
-  handle('fs:hash', (_event, filePath, algo) => fileAccess.hashFile(filePath, algo));
-  handle('shell:reveal', async (_event, filePath) => {
-    shell.showItemInFolder(await fileAccess.resolveAllowed(filePath));
+  handle('fs:readDir', (target, dirPath) => target.access.readDirectory(dirPath));
+  handle('fs:stat', (target, filePath) => target.access.statFile(filePath));
+  handle('fs:isSameFile', (target, approvedPath, otherPath) => target.access.isSameApprovedFile(approvedPath, otherPath));
+  handle('fs:hash', (target, filePath, algo) => target.access.hashFile(filePath, algo));
+  handle('shell:reveal', async (target, filePath) => {
+    shell.showItemInFolder(await target.access.resolveAllowed(filePath));
   });
 
-  handle('large:open', (event, filePath, options) => largeFiles.open(event.sender.id, filePath, options));
-  handle('large:window', (event, handleId, request) => largeFiles.window(event.sender.id, handleId, request));
-  handle('large:locate', (event, handleId, windowId, modelLine) => largeFiles.locate(event.sender.id, handleId, windowId, modelLine));
-  handle('large:commit', (event, handleId, commit) => largeFiles.commit(event.sender.id, handleId, commit));
-  handle('large:undo', (event, handleId) => largeFiles.undo(event.sender.id, handleId));
-  handle('large:redo', (event, handleId) => largeFiles.redo(event.sender.id, handleId));
-  handle('large:find', (event, handleId, reqId, query, from, direction, wrap) =>
-    largeFiles.find(event.sender.id, handleId, reqId, query, from, direction, wrap),
+  handle('large:open', (target, filePath, options) => largeFiles.open(target.id, filePath, options));
+  handle('large:window', (target, handleId, request) => largeFiles.window(target.id, handleId, request));
+  handle('large:locate', (target, handleId, windowId, modelLine) => largeFiles.locate(target.id, handleId, windowId, modelLine));
+  handle('large:commit', (target, handleId, commit) => largeFiles.commit(target.id, handleId, commit));
+  handle('large:undo', (target, handleId) => largeFiles.undo(target.id, handleId));
+  handle('large:redo', (target, handleId) => largeFiles.redo(target.id, handleId));
+  handle('large:find', (target, handleId, reqId, query, from, direction, wrap) =>
+    largeFiles.find(target.id, handleId, reqId, query, from, direction, wrap),
   );
-  handle('large:count', (event, handleId, reqId, query) => largeFiles.count(event.sender.id, handleId, reqId, query));
-  handle('large:cancel', (event, handleId, reqId) => largeFiles.cancel(event.sender.id, handleId, reqId));
-  handle('large:save', (event, handleId, reqId, options) => largeFiles.save(event.sender.id, handleId, reqId, options));
-  handle('large:saveAs', (event, handleId, reqId, targetPath, options) =>
-    largeFiles.saveAs(event.sender.id, handleId, reqId, targetPath, options),
+  handle('large:count', (target, handleId, reqId, query) => largeFiles.count(target.id, handleId, reqId, query));
+  handle('large:cancel', (target, handleId, reqId) => largeFiles.cancel(target.id, handleId, reqId));
+  handle('large:save', (target, handleId, reqId, options) => largeFiles.save(target.id, handleId, reqId, options));
+  handle('large:saveAs', (target, handleId, reqId, targetPath, options) =>
+    largeFiles.saveAs(target.id, handleId, reqId, targetPath, options),
   );
-  handle('large:refresh', (event, handleId) => largeFiles.refresh(event.sender.id, handleId));
-  handle('large:close', (event, handleId) => largeFiles.close(event.sender.id, handleId));
+  handle('large:refresh', (target, handleId) => largeFiles.refresh(target.id, handleId));
+  handle('large:close', (target, handleId) => largeFiles.close(target.id, handleId));
 
-  handle('files:create', (_event, filePath, content) => chatFiles.createFile(filePath, content));
-  handle('files:rename', (_event, filePath, newName) => chatFiles.renameFile(filePath, newName));
-  handle('files:move', (_event, filePath, destDir) => chatFiles.moveFile(filePath, destDir));
-  handle('files:mkdir', (_event, parentDir, name) => chatFiles.makeFolder(parentDir, name));
-  handle('files:trash', (_event, filePath) =>
-    chatFiles.trashFile(filePath, {
+  handle('files:create', (target, filePath, content) => chatFiles.createFile(target.access, filePath, content));
+  handle('files:rename', (target, filePath, newName, userInitiated) =>
+    chatFiles.renameFile(target.access, filePath, newName, userInitiated === true),
+  );
+  handle('files:move', (target, filePath, destDir) => chatFiles.moveFile(target.access, filePath, destDir));
+  handle('files:mkdir', (target, parentDir, name, userInitiated) =>
+    chatFiles.makeFolder(target.access, parentDir, name, userInitiated === true),
+  );
+  handle('files:newFile', (target, parentDir, name) => chatFiles.newFile(target.access, parentDir, name));
+  handle('files:copy', (target, paths, destDir) => fileTransfer.transferEntries(target.access, 'copy', paths, destDir));
+  handle('files:moveEntries', (target, paths, destDir) => fileTransfer.transferEntries(target.access, 'move', paths, destDir));
+  handle('folder:close', async (target, keepPaths) => {
+    // Files of open tabs stay saveable: each one that is allowed now is approved on its own before the folder goes.
+    if (Array.isArray(keepPaths)) {
+      for (const keepPath of keepPaths.slice(0, MAX_KEEP_PATHS)) {
+        try {
+          await target.access.resolveAllowed(keepPath);
+          await target.access.approveFile(keepPath);
+        } catch {
+          // Not allowed, not a regular file or gone: it simply is not kept.
+        }
+      }
+    }
+    target.access.clearRoot();
+    if (findInFiles) {
+      findInFiles.cancelOwner(target.id);
+    }
+    return { ok: true };
+  });
+  handle('dialog:newFolder', async (target) => {
+    if (target.access.getApprovedRoot() !== null) {
+      return { ok: false, code: 'folderOpen', message: 'A folder is already open. Create the new folder inside it.' };
+    }
+    const result = await dialog.showSaveDialog(target.window, {
+      title: 'New Folder',
+      buttonLabel: 'Create Folder',
+      properties: ['createDirectory'],
+    });
+    if (result.canceled || !result.filePath) {
+      return { ok: false, code: 'cancelled', message: 'No folder was created.', cancelled: true };
+    }
+    return chatFiles.createFolderAt(target.access, result.filePath);
+  });
+  handle('files:trash', (target, filePath) =>
+    chatFiles.trashFile(target.access, filePath, {
       confirmTrash: async (name, folder) => {
-        const { response } = await dialog.showMessageBox(appWindow(), {
+        const { response } = await dialog.showMessageBox(target.window, {
           type: 'warning',
           buttons: ['Yes', 'No'],
           defaultId: 1,
@@ -584,7 +897,7 @@ function registerIpc(): void {
   );
   handle('app:info', () => ({ version: app.getVersion() }));
   handle('encoding:list', () => textCodec.ENCODINGS);
-  handle('encoding:check', (_event, content, encodingId) => {
+  handle('encoding:check', (_target, content, encodingId) => {
     if (typeof content !== 'string' || content.length > MAX_ENCODING_CHECK_CHARS || !textCodec.isKnownEncoding(encodingId)) {
       throw new Error('Invalid encoding check.');
     }
@@ -592,115 +905,129 @@ function registerIpc(): void {
   });
 
   handle('settings:get', () => ({ values: settingsStore.get(), fresh: settingsStore.isFresh() }));
-  handle('settings:set', (_event, patch) => {
+  handle('settings:set', (_target, patch) => {
     console.info(`[settings] patch from the window: ${patch && typeof patch === 'object' ? Object.keys(patch).join(', ') : '?'}`);
     return settingsStore.patch(patch);
   });
   handle('commands:table', () => menuBuilder.effectiveTable(settingsStore.get().keybindings));
 
   handle('recent:list', () => userStore.recent.list());
-  handle('recent:add', async (_event, filePath) => {
-    await userStore.recent.add(await fileAccess.resolveAllowed(filePath));
+  handle('recent:add', async (target, filePath) => {
+    await userStore.recent.add(await target.access.resolveAllowed(filePath));
     rebuildMenu();
   });
-  handle('recent:approveAt', (_event, index) => approveRecentAt(index));
+  handle('recent:approveAt', (target, index) => approveRecentAt(target.access, index));
   handle('recent:clear', async () => {
     await userStore.recent.clear();
     rebuildMenu();
   });
 
   handle('macros:get', () => userStore.macros.get(menuBuilder.isKnownCommand));
-  handle('macros:set', (_event, list) => userStore.macros.set(list, menuBuilder.isKnownCommand));
+  handle('macros:set', (_target, list) => userStore.macros.set(list, menuBuilder.isKnownCommand));
 
-  handle('session:save', (_event, snapshot) => sessionStore.save(snapshot));
-  handle('session:load', () => {
+  // session.json belongs to the window that owns the session; other windows neither restore nor overwrite it.
+  handle('session:save', (target, snapshot) => (target.ownsSession ? sessionStore.save(target.access, snapshot) : []));
+  handle('session:load', (target) => {
+    if (!target.ownsSession) {
+      return null;
+    }
     if (skipSession) {
       skipSession = false;
       return null;
     }
-    return sessionStore.load();
+    return sessionStore.load(target.access);
   });
   handle('sessions:list', () => sessionStore.listNamed());
-  handle('sessions:save', (_event, name, snapshot) => sessionStore.saveNamed(name, snapshot));
-  handle('sessions:load', (_event, id) => sessionStore.loadNamed(id));
-  handle('sessions:delete', (_event, id) => sessionStore.deleteNamed(id));
+  handle('sessions:save', (target, name, snapshot) => sessionStore.saveNamed(target.access, name, snapshot));
+  handle('sessions:load', (target, id) => sessionStore.loadNamed(target.access, id));
+  handle('sessions:delete', (_target, id) => sessionStore.deleteNamed(id));
 
-  handle('window:setFullScreen', (_event, value) => mainWindow?.setFullScreen(value === true));
-  handle('window:setAlwaysOnTop', (_event, value) => mainWindow?.setAlwaysOnTop(value === true));
+  handle('window:setFullScreen', (target, value) => target.window.setFullScreen(value === true));
+  handle('window:setAlwaysOnTop', (target, value) => target.window.setAlwaysOnTop(value === true));
+  handle('window:new', () => {
+    createAppWindow();
+  });
+  handle('window:info', (target) => ({ ownsSession: target.ownsSession }));
 
-  handle('search:start', (_event, options) => {
+  handle('search:start', (target, options) => {
     if (!findInFiles) {
       throw new Error('Find in Files is not available.');
     }
     const values = settingsStore.get();
     const { searchId } = findInFiles.start(options, {
-      root: fileAccess.getApprovedRoot(),
-      send: (searchEvent: CpSearchEvent) => send('search:event', searchEvent),
+      owner: target.id,
+      root: target.access.getApprovedRoot(),
+      send: (searchEvent: CpSearchEvent) => sendTo(target, 'search:event', searchEvent),
       limits: { maxResults: values['search.maxResults'], maxFileKB: values['search.maxFileKB'] },
       fallbackEncoding: values['files.fallbackEncoding'],
     });
     return { searchId };
   });
-  handle('search:cancel', (_event, searchId) => findInFiles !== null && findInFiles.cancel(searchId));
+  handle('search:cancel', (target, searchId) => findInFiles !== null && findInFiles.cancel(target.id, searchId));
 
-  handle('watch:add', async (_event, filePath) => {
-    if (!watcher || !settingsStore.get()['files.watch']) {
+  handle('watch:add', async (target, filePath) => {
+    if (!target.watcher || !settingsStore.get()['files.watch']) {
       return { ok: false };
     }
     try {
-      return { ok: await watcher.add(filePath) };
+      return { ok: await target.watcher.add(filePath) };
     } catch {
       return { ok: false };
     }
   });
-  handle('watch:remove', (_event, filePath) => {
-    if (watcher) {
-      watcher.remove(filePath);
+  handle('watch:remove', (target, filePath) => {
+    if (target.watcher) {
+      target.watcher.remove(filePath);
     }
     return { ok: true };
   });
 
-  handle('grammar:check', (_event, text) => grammarService.check(text));
-  handle('spell:check', (_event, words) => (spellcheck ? spellcheck.check(words) : { misspelled: [] }));
-  handle('spell:addWord', (_event, word) => (spellcheck ? spellcheck.addWord(word) : { ok: false }));
+  handle('grammar:check', (_target, text) => grammarService.check(text));
+  handle('spell:check', (_target, words) => (spellcheck ? spellcheck.check(words) : { misspelled: [] }));
+  handle('spell:addWord', (_target, word) => (spellcheck ? spellcheck.addWord(word) : { ok: false }));
 
   ipcMain.on('app:ready', (event) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame || rendererReady) {
+    const target = senderWindow(event);
+    if (!target || target.rendererReady) {
       return;
     }
-    rendererReady = true;
-    if (pendingOpen) {
-      send('open-paths', pendingOpen);
-      pendingOpen = null;
+    target.rendererReady = true;
+    const pending = target.pendingOpen;
+    target.pendingOpen = null;
+    if (pending) {
+      deliverOpen(target, pending).catch((error: unknown) => console.error(`Could not open the paths: ${errorMessage(error)}`));
     }
   });
 
   ipcMain.on('app:closeCancelled', (event) => {
-    if (mainWindow && event.senderFrame === mainWindow.webContents.mainFrame) {
-      closeRequested = false;
+    const target = senderWindow(event);
+    if (target) {
+      target.closeRequested = false;
     }
   });
 
   // The preload reports the real paths of a trusted user drop; the drop itself is the user's consent, so no dialog.
   ipcMain.on('fs:dropped', (event, paths: unknown) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame || !Array.isArray(paths)) {
+    const target = senderWindow(event);
+    if (!target || !Array.isArray(paths)) {
       return;
     }
     const candidates = (paths as unknown[])
       .slice(0, MAX_DROPPED_FILES)
       .filter((item): item is string => typeof item === 'string' && item.length <= MAX_ARG_LENGTH && path.isAbsolute(item));
-    approveCommandLinePaths(candidates)
-      .then((approved) => openPaths(approved))
+    approveCommandLinePaths(target.access, candidates)
+      .then((approved) => openIn(target, { paths: approved }))
       .catch((error: unknown) => console.error(`Could not open the dropped files: ${errorMessage(error)}`));
   });
 
   ipcMain.on('app:closeApproved', (event) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame || !closeRequested) {
+    const target = senderWindow(event);
+    if (!target || !target.closeRequested) {
       return;
     }
-    closeRequested = false;
-    closeApproved = true;
-    mainWindow.close();
+    target.closeRequested = false;
+    target.closeApproved = true;
+    target.window.close();
   });
 }
 
@@ -765,7 +1092,8 @@ function registerAi(): void {
     try {
       const registered = aiIpc.registerAiIpc({
         handle: handleUntyped,
-        send,
+        broadcast,
+        sendTo: sendToId,
         getSettings: aiSettingsView,
         patchSettings: (patch: unknown) => settingsStore.patch(patch),
         userDataDir: app.getPath('userData'),
@@ -913,9 +1241,10 @@ async function installModel(): Promise<number> {
 }
 
 /**
- * macOS hands Finder "Open With"/double-click files to the running app (or the one being launched) through `open-file`.
- * Files that arrive while the app is launching count as command-line files; later ones come from another process
- * and get the same confirmation as a second instance. Events of one Finder action are batched into one dialog.
+ * macOS hands Finder "Open With"/double-click files (and folders dropped on the Dock icon) to the running app (or
+ * the one being launched) through `open-file`. Paths that arrive while the app is launching count as command-line
+ * paths; later ones come from another process and are handled like a second instance (confirmation, a folder opens
+ * a new window). Events of one Finder action are batched into one dialog.
  */
 function registerMacOpenFile(): void {
   let batch: string[] = [];
@@ -924,10 +1253,7 @@ function registerMacOpenFile(): void {
     const paths = batch;
     batch = [];
     timer = null;
-    confirmSecondInstanceOpen(paths)
-      .then((confirmed) => (confirmed ? approveCommandLinePaths(paths) : []))
-      .then((approved) => openPaths(approved))
-      .catch((error: unknown) => console.error(`Could not open the files from Finder: ${errorMessage(error)}`));
+    openFromOtherLaunch(paths).catch((error: unknown) => console.error(`Could not open the files from Finder: ${errorMessage(error)}`));
   };
   app.on('open-file', (event, filePath) => {
     event.preventDefault();
@@ -964,23 +1290,46 @@ function runInstallMode(): void {
   });
 }
 
+/**
+ * Startup of the normal app: the first window owns the session; command-line files and the first command-line
+ * folder open in it after its session was restored.
+ */
+async function startApp(): Promise<void> {
+  hardenSession();
+  try {
+    await settingsStore.load({ isKnownCommand: menuBuilder.isKnownCommand, onChange: onSettingsChanged });
+    await userStore.recent.load(fileAccess.isUsablePath);
+    savedWindowState = await userStore.windowState.get(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+  } catch (error) {
+    console.error(`Could not load the saved settings: ${errorMessage(error)}`);
+  }
+  registerIpc();
+  registerAi();
+  rebuildMenu();
+  const primary = createAppWindow({ ownsSession: true });
+  const { paths, line, noSession } = parseArgs(process.argv.slice(app.isPackaged ? 1 : 2), process.cwd());
+  skipSession = noSession;
+  const { folders, files } = await splitLaunchPaths([...paths, ...macLaunchFiles]);
+  macLaunchFiles = [];
+  openIn(primary, {
+    paths: await approveCommandLinePaths(primary.access, files),
+    line,
+    folder: folders.length > 0 ? folders[0] : undefined,
+  });
+  appStarted = true;
+}
+
 if (INSTALL_MODE) {
   runInstallMode();
 } else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  // One process for every window: another `codepad ...` launch hands its arguments and folder to this process.
   app.on('second-instance', (_event, argv, workingDirectory) => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      mainWindow.focus();
-    }
     const { paths, line } = parseArgs(argv.slice(app.isPackaged ? 1 : 2), workingDirectory);
-    confirmSecondInstanceOpen(paths)
-      .then((confirmed) => (confirmed ? approveCommandLinePaths(paths) : []))
-      .then((approved) => openPaths(approved, line))
-      .catch((error: unknown) => console.error(`Could not open the files from the second instance: ${errorMessage(error)}`));
+    startup
+      .then(() => openFromOtherLaunch(paths, line))
+      .catch((error: unknown) => console.error(`Could not open the paths from the second instance: ${errorMessage(error)}`));
   });
 
   if (process.platform === 'darwin') {
@@ -993,9 +1342,6 @@ if (INSTALL_MODE) {
       findInFiles.cancelAll();
     }
     largeFiles.dispose().catch((error: unknown) => console.error(`Could not close large files: ${errorMessage(error)}`));
-    if (watcher) {
-      watcher.dispose();
-    }
     if (ai && !aiDisposed) {
       // Quitting resumes once the AI worker and download have shut down.
       event.preventDefault();
@@ -1003,30 +1349,7 @@ if (INSTALL_MODE) {
     }
   });
 
-  app.whenReady().then(async () => {
-    hardenSession();
-    try {
-      await settingsStore.load({ isKnownCommand: menuBuilder.isKnownCommand, onChange: onSettingsChanged });
-      await userStore.recent.load(fileAccess.isUsablePath);
-    } catch (error) {
-      console.error(`Could not load the saved settings: ${errorMessage(error)}`);
-    }
-    if (fileWatcher) {
-      watcher = fileWatcher.createWatcher({
-        resolveAllowed: fileAccess.resolveAllowed,
-        onEvent: (watchEvent) => send('watch:event', watchEvent),
-      });
-    }
-    registerIpc();
-    registerAi();
-    rebuildMenu();
-    createWindow();
-    const { paths, line, noSession } = parseArgs(process.argv.slice(app.isPackaged ? 1 : 2), process.cwd());
-    skipSession = noSession;
-    openPaths(await approveCommandLinePaths([...paths, ...macLaunchFiles]), line);
-    macLaunchFiles = [];
-    appStarted = true;
-  });
+  startup = app.whenReady().then(startApp);
 
   app.on('window-all-closed', () => app.quit());
 }

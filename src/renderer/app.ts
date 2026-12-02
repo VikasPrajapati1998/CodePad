@@ -156,11 +156,14 @@
   let ctx: CodePadCtx | null = null;
   // Assigned in init() right after the editor exists (it needs the editor); nothing reads it before that.
   let largeCtl!: CodePadLargeController;
+  let explorer!: CodePadExplorerController;
   let extensionMap = new Map<string, string>();
   let filenameMap = new Map<string, string>();
   let languageIds = new Set<string>();
   let sessionTimer: number | undefined;
   let sessionRestored: Promise<void> = Promise.resolve();
+  // Only the window that owns session.json stores its tabs; any other window asks before unsaved work is lost.
+  let ownsSession = false;
   let appVersion = '';
   const encodingLabels = new Map<string, string>();
   // Tab bar extension points (ctx.tabs.decorate / onContextMenu / interceptClose).
@@ -1527,6 +1530,9 @@
   }
 
   function scheduleSessionSave(): void {
+    if (!ownsSession) {
+      return;
+    }
     clearTimeout(sessionTimer);
     sessionTimer = setTimeout(async () => {
       await sessionRestored;
@@ -1712,7 +1718,7 @@
       [...tabs].reverse().forEach(removeTab);
     }
     if (session.root) {
-      await showFolder(session.root);
+      await explorer.show(session.root);
     }
     const restored: { tab: SessionTab; active: boolean }[] = [];
     const notes: string[] = [];
@@ -1766,9 +1772,38 @@
     }
   }
 
+  /** A window that does not own the session keeps nothing: every unsaved tab asks, untitled text once for all. */
+  async function confirmCloseWithoutSession(): Promise<boolean> {
+    const untitled = tabs.filter((tab) => !tab.dirty && tab.kind === 'text' && !tab.path && tab.model.getValueLength() > 0);
+    if (untitled.length > 0) {
+      const choice = await ui.confirm({
+        title: 'Close Window',
+        message: `${untitled.length} untitled tab(s) in this window have not been saved. Close the window without saving them?`,
+        buttons: ['Yes', 'No'],
+      });
+      if (choice !== 0) {
+        return false;
+      }
+    }
+    for (const tab of tabs.filter((item) => item.dirty)) {
+      if (!(await confirmDiscard(tab))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async function requestClose(): Promise<void> {
     await sessionRestored;
     clearTimeout(sessionTimer);
+    if (!ownsSession) {
+      if (await confirmCloseWithoutSession()) {
+        api.approveClose();
+      } else {
+        api.cancelClose();
+      }
+      return;
+    }
     let toConfirm: CodePadTab[];
     try {
       await persistSession();
@@ -1791,83 +1826,93 @@
 
   // ---------- File tree ----------
 
-  async function renderDir(container: HTMLElement, dirPath: string, depth: number): Promise<void> {
-    let entries: CpDirEntry[];
-    try {
-      entries = await api.readDir(dirPath);
-    } catch (error) {
-      setStatus(`Could not read ${baseName(dirPath)}: ${errorMessage(error)}`);
-      return;
-    }
-    entries.forEach((entry) => {
-      const row = document.createElement('div');
-      row.className = 'tree-row';
-      row.dataset.path = entry.path;
-      row.style.paddingLeft = `${8 + depth * 12}px`;
-
-      const arrow = document.createElement('span');
-      arrow.className = 'arrow';
-      arrow.textContent = entry.isDirectory ? '▸' : '';
-      const label = document.createElement('span');
-      label.className = 'label';
-      label.textContent = shown(entry.name);
-      row.append(arrow, label);
-      container.appendChild(row);
-
-      if (!entry.isDirectory) {
-        row.addEventListener('click', () => openPath(entry.path));
-        return;
-      }
-      const children = document.createElement('div');
-      container.appendChild(children);
-      let loaded = false;
-      row.addEventListener('click', async () => {
-        const expanded = arrow.textContent === '▾';
-        if (expanded) {
-          arrow.textContent = '▸';
-          children.hidden = true;
-          return;
-        }
-        arrow.textContent = '▾';
-        children.hidden = false;
-        if (!loaded) {
-          loaded = true;
-          await renderDir(children, entry.path, depth + 1);
-          highlightTreeFile();
-        }
-      });
-    });
-  }
-
-  async function showFolder(dirPath: string): Promise<void> {
-    els.folderName.textContent = shown(baseName(dirPath));
-    els.fileTree.replaceChildren();
-    await renderDir(els.fileTree, dirPath, 0);
-    bus.emit('folder:changed', dirPath);
-  }
-
-  async function openFolder(): Promise<void> {
-    const dirPath = await api.openFolder();
-    if (!dirPath) {
-      return;
-    }
-    await showFolder(dirPath);
+  /** Shows a folder main approved for this window (dialog or command line) in the explorer. */
+  async function showOpenedFolder(dirPath: string): Promise<void> {
+    await explorer.show(dirPath);
     appSettings.set('ui.sidebar', true);
     panelsHost.show('explorer');
     scheduleSessionSave();
   }
 
-  function highlightTreeFile(): void {
-    els.fileTree.querySelectorAll('.tree-row.active').forEach((row) => row.classList.remove('active'));
-    if (!activeTab || !activeTab.path) {
+  async function openFolder(): Promise<void> {
+    const dirPath = await api.openFolder();
+    if (dirPath) {
+      await showOpenedFolder(dirPath);
+    }
+  }
+
+  /** Close Folder: main forgets the folder but keeps the files of the open tabs approved, so they stay saveable. */
+  async function closeFolder(): Promise<void> {
+    if (!explorer.root()) {
+      setStatus('No folder is open.');
       return;
     }
-    const activePath = activeTab.path;
-    els.fileTree.querySelectorAll<HTMLElement>('.tree-row').forEach((row) => {
-      if (row.dataset.path === activePath) {
-        row.classList.add('active');
+    await api.closeFolder(tabs.flatMap((tab) => (tab.path ? [tab.path] : [])));
+    explorer.clear();
+    scheduleSessionSave();
+    setStatus('Folder closed.');
+  }
+
+  /** File > New File...: a name inside the selected Explorer folder, otherwise the Save As dialog picks the place. */
+  async function newFileAt(): Promise<void> {
+    const folder = explorer.selectedFolder();
+    if (folder) {
+      await explorer.newFile(folder);
+      return;
+    }
+    const tab = addTab({ content: '' });
+    if (await saveTabAs(tab)) {
+      if (tab.path) {
+        await explorer.refreshParentOf(tab.path);
       }
-    });
+    } else {
+      removeTab(tab);
+    }
+  }
+
+  /** The open tab follows its file after a rename or move in the Explorer. */
+  function repointTab(tab: CodePadTab, newPath: string): void {
+    if (isLargeTab(tab)) {
+      // Main keeps the large file by its old path: reopen it at the new one (a tab with edits stays as it is).
+      if (!tab.dirty) {
+        removeTab(tab);
+        void openPath(newPath);
+      } else {
+        setStatus(`${tab.name} has unsaved edits and keeps its old path: save it and reopen it.`);
+      }
+      return;
+    }
+    const oldPath = tab.path;
+    tab.path = newPath;
+    tab.name = baseName(newPath);
+    updateStatusForModel();
+    highlightTreeFile();
+    renderTabs();
+    bus.emit('tab:pathChanged', tab, oldPath);
+    scheduleSessionSave();
+  }
+
+  /** The file of a tab was deleted: the tab stays open as a modified, file-less tab (Save asks for a new place). */
+  function markFileGone(tab: CodePadTab): void {
+    if (isLargeTab(tab)) {
+      setStatus(`${tab.name} was deleted; the tab shows what was loaded.`);
+      return;
+    }
+    const oldPath = tab.path;
+    tab.path = null;
+    if (tab.kind === 'text') {
+      forceDirty(tab);
+    } else {
+      markDirty(tab, true);
+    }
+    updateStatusForModel();
+    renderTabs();
+    bus.emit('tab:pathChanged', tab, oldPath);
+    scheduleSessionSave();
+  }
+
+  function highlightTreeFile(): void {
+    explorer.highlightActive();
   }
 
   // ---------- Status bar ----------
@@ -2091,9 +2136,15 @@
   function registerCoreCommands(): void {
     const core: Record<string, () => unknown> = {
       'file.new': () => addTab({ content: '' }),
+      'window.new': () => api.window.newWindow(),
       'file.open': handleOpenFiles,
       'file.openAsText': openActiveAsText,
       'file.openFolder': openFolder,
+      'folder.close': closeFolder,
+      'file.newFileAt': newFileAt,
+      'file.newFolder': () => explorer.newFolder(),
+      'explorer.refresh': () => explorer.refresh(),
+      'explorer.collapseAll': () => explorer.collapseAll(),
       'file.save': () => activeTab && saveTab(activeTab),
       'file.saveAs': () => activeTab && saveTabAs(activeTab),
       'file.saveAll': saveAll,
@@ -2487,7 +2538,10 @@
     });
 
     api.onCommand(({ id }) => commandRegistry.execute(id));
-    api.onOpenPaths(async ({ paths, line }) => {
+    api.onOpenPaths(async ({ paths, line, folder }) => {
+      if (folder) {
+        await showOpenedFolder(folder);
+      }
       for (let index = 0; index < paths.length; index += 1) {
         await openPath(paths[index], { line: index === 0 ? line : undefined });
       }
@@ -2518,6 +2572,12 @@
       appVersion = (await api.appInfo()).version;
     } catch (error) {
       console.error('Could not load the command table:', error);
+    }
+    try {
+      ownsSession = (await api.window.info()).ownsSession;
+    } catch (error) {
+      // Without the answer this window behaves like a secondary one: it asks before unsaved work is lost.
+      console.error('Could not read the window information:', error);
     }
     await loadEncodingLabels();
 
@@ -2552,6 +2612,25 @@
       openText,
       baseName,
       encodingLabel,
+    });
+    explorer = window.CodePadExplorer.create({
+      api,
+      ui,
+      bus,
+      platform,
+      tree: els.fileTree,
+      title: els.folderName,
+      toolbar: byId('explorer-toolbar'),
+      setStatus,
+      displayName: shown,
+      baseName,
+      openPath,
+      listTabs: () => [...tabs],
+      getActivePath: () => (activeTab ? activeTab.path : null),
+      repointTab,
+      markFileGone,
+      execute: (commandId) => void commandRegistry.execute(commandId),
+      openFolderAt: showOpenedFolder,
     });
     ctx = buildContext();
     registerCoreCommands();

@@ -693,6 +693,68 @@
     });
   }
 
+  /** Compass directions of the eight resize handles (edges and corners). */
+  const RESIZE_DIRECTIONS = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'] as const;
+
+  /**
+   * Adds invisible edge/corner handles to the pop-up. Dragging one changes width and/or height within the window;
+   * from the left/top the pop-up moves too, so the opposite edge stays fixed. Resizing leaves maximized mode.
+   */
+  function addResizeHandles(box: HTMLElement): void {
+    RESIZE_DIRECTIONS.forEach((dir) => {
+      const handle = el('div', `cp-chat-resize cp-chat-resize-${dir}`);
+      handle.setAttribute('aria-hidden', 'true');
+      handle.addEventListener('pointerdown', (down) => {
+        if (down.button !== 0) {
+          return;
+        }
+        down.preventDefault();
+        if (maximized) {
+          maximized = null;
+          syncMaximizeButton();
+        }
+        const start = box.getBoundingClientRect();
+        const style = getComputedStyle(box);
+        const move = (event: PointerEvent): void => {
+          const view = viewport();
+          const minWidth = Math.min(parseFloat(style.minWidth) || 0, view.width - 2 * EDGE_GAP);
+          const minHeight = Math.min(parseFloat(style.minHeight) || 0, view.height - 2 * EDGE_GAP);
+          const deltaX = event.clientX - down.clientX;
+          const deltaY = event.clientY - down.clientY;
+          let { left, top, width, height } = start;
+          if (dir.includes('e')) {
+            width = clamp(start.width + deltaX, minWidth, view.width - EDGE_GAP - start.left);
+          } else if (dir.includes('w')) {
+            width = clamp(start.width - deltaX, minWidth, start.right - EDGE_GAP);
+            left = start.right - width;
+          }
+          if (dir.includes('s')) {
+            height = clamp(start.height + deltaY, minHeight, view.height - EDGE_GAP - start.top);
+          } else if (dir.includes('n')) {
+            height = clamp(start.height - deltaY, minHeight, start.bottom - EDGE_GAP);
+            top = start.bottom - height;
+          }
+          box.style.width = `${width}px`;
+          box.style.height = `${height}px`;
+          popupPos = placeInside(box, { x: left, y: top });
+        };
+        const end = (): void => {
+          handle.removeEventListener('pointermove', move);
+          handle.removeEventListener('pointerup', end);
+          handle.removeEventListener('pointercancel', end);
+          if (handle.hasPointerCapture(down.pointerId)) {
+            handle.releasePointerCapture(down.pointerId);
+          }
+        };
+        handle.setPointerCapture(down.pointerId);
+        handle.addEventListener('pointermove', move);
+        handle.addEventListener('pointerup', end);
+        handle.addEventListener('pointercancel', end);
+      });
+      box.appendChild(handle);
+    });
+  }
+
   const fabTarget = (): DragTarget | null =>
     fab ? { node: fab, onMove: (pos) => { fabPos = pos; } } : null;
   const popupTarget = (): DragTarget | null =>
@@ -870,6 +932,11 @@
       maximized = { x: rect.left, y: rect.top, width: box.style.width, height: box.style.height };
       applyMaximized();
     }
+    syncMaximizeButton();
+  }
+
+  /** Updates the Maximize/Restore button label and aria state from `maximized`. */
+  function syncMaximizeButton(): void {
     const on = maximized !== null;
     setButtonLabel(need(maximizeButton), on ? '❐' : '□', on ? 'Restore the chat size' : 'Maximize the chat', on);
   }
@@ -966,6 +1033,7 @@
     composer.append(input, sendButton, stopButton);
 
     box.append(header, toolbar, buildQuickActions(), transcript, statusLine, composer);
+    addResizeHandles(box);
     box.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         event.stopPropagation();

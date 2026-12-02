@@ -2,7 +2,8 @@
  * Find in Files driver (main process). Validates the renderer's request, always
  * searches under the approved root, and runs the search in a worker thread so a
  * pathological regex cannot freeze the app and cancellation is a real terminate.
- * Wired to the search:start / search:cancel IPC handlers by main.ts.
+ * Wired to the search:start / search:cancel IPC handlers by main.ts. Each app window (owner = its webContents id)
+ * has at most one running search; a new search or the window closing cancels only that window's search.
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -50,8 +51,12 @@ interface SearchLimits {
   maxFileKB?: number;
 }
 
-/** What `start` needs from main. `root` must be fileAccess.getApprovedRoot(); `send` forwards an event to the renderer. */
+/**
+ * What `start` needs from main. `owner` is the window's webContents id, `root` its approved folder
+ * (`AccessScope.getApprovedRoot()`); `send` forwards an event to that window.
+ */
 export interface SearchContext {
+  owner: number;
   root: string | null;
   send: (event: CpSearchEvent) => void;
   limits?: SearchLimits;
@@ -64,7 +69,8 @@ export interface RunningSearch {
   cancel: () => void;
 }
 
-let current: RunningSearch | null = null;
+/** The running search of each window, by owner. */
+const running = new Map<number, RunningSearch>();
 
 function clamp(value: unknown, [min, max]: readonly [number, number], fallback: number): number {
   const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback;
@@ -144,7 +150,7 @@ function normalizeOptions(input: unknown, limits: SearchLimits | undefined): Nor
 }
 
 /**
- * Starts a search under `root`, cancelling any search that is still running.
+ * Starts a search under `root`, cancelling the search this window still has running.
  * @param rawOptions Options from the renderer (see the design, section C.3).
  * @throws {Error} when no folder is open or the options are invalid.
  */
@@ -153,7 +159,7 @@ function start(rawOptions: unknown, context: SearchContext): RunningSearch {
   const realRoot = fs.realpathSync(context.root);
   const opts = normalizeOptions(rawOptions, context.limits);
   const startDir = resolveStart(realRoot, (rawOptions as { subPath?: unknown }).subPath);
-  cancelAll();
+  cancelOwner(context.owner);
 
   const searchId = crypto.randomUUID();
   const startedAt = Date.now();
@@ -171,7 +177,7 @@ function start(rawOptions: unknown, context: SearchContext): RunningSearch {
     if (finished) return;
     finished = true;
     clearInterval(watchdog);
-    if (current && current.searchId === searchId) current = null;
+    if (running.get(context.owner)?.searchId === searchId) running.delete(context.owner);
     worker.terminate().catch(() => undefined);
     context.send({ ...event, searchId });
   };
@@ -214,23 +220,30 @@ function start(rawOptions: unknown, context: SearchContext): RunningSearch {
         elapsedMs: Date.now() - startedAt
       }
     });
-  current = { searchId, cancel: cancelSearch };
-  return { searchId, cancel: cancelSearch };
+  const search = { searchId, cancel: cancelSearch };
+  running.set(context.owner, search);
+  return search;
 }
 
 /**
- * Cancels the given search.
- * @returns true when it was the running search.
+ * Cancels the given search of a window.
+ * @returns true when it was that window's running search.
  */
-function cancel(searchId: string): boolean {
-  if (!current || current.searchId !== searchId) return false;
-  current.cancel();
+function cancel(owner: number, searchId: string): boolean {
+  const search = running.get(owner);
+  if (!search || search.searchId !== searchId) return false;
+  search.cancel();
   return true;
 }
 
-/** Cancels whatever search is running (new search, window close, quit). */
-function cancelAll(): void {
-  if (current) current.cancel();
+/** Cancels the search a window has running (new search, window close). */
+function cancelOwner(owner: number): void {
+  running.get(owner)?.cancel();
 }
 
-export { start, cancel, cancelAll };
+/** Cancels every running search (quit). */
+function cancelAll(): void {
+  [...running.values()].forEach((search) => search.cancel());
+}
+
+export { start, cancel, cancelOwner, cancelAll };
