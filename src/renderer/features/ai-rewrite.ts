@@ -112,7 +112,7 @@
       await notice(ctx, title, 'The AI model could not be downloaded because there is no internet connection. Use AI > Download AI Model when you are online.');
       return false;
     }
-    const answer = await notice(ctx, title, 'This needs the local AI model, which is not installed yet (523 MB, downloaded once).', ['Download AI model', 'Cancel']);
+    const answer = await notice(ctx, title, 'This needs the local AI model, which is not installed yet (812 MB, downloaded once).', ['Download AI model', 'Cancel']);
     if (answer === 0) {
       ctx.commands.execute('ai.downloadModel');
     }
@@ -139,7 +139,7 @@
     const answer = await notice(
       ctx,
       title,
-      'The built-in Qwen3 model is small, so quality is limited for long text. Review the changes carefully before applying them, or choose a larger model in AI > Manage Models.',
+      'The built-in Qwen3.5 model is small, so quality is limited for long text. Review the changes carefully before applying them, or choose a larger model in AI > Manage Models.',
       ['Continue', 'Cancel'],
     );
     return answer === 0;
@@ -343,7 +343,7 @@
       ctx.status.set(`${verb(current.mode)}: no changes suggested.`);
       const reasons = (ev.warnings ?? []).length > 0
         ? `Why:\n- ${(ev.warnings ?? []).join('\n- ')}`
-        : 'The model returned the text as it was. The built-in Qwen3 model is very small and often ignores instructions such as "bullet points"; a larger model added in AI > Manage Models follows them much better.';
+        : 'The model returned the text as it was. The built-in Qwen3.5 model is very small and often ignores instructions such as "bullet points"; a larger model added in AI > Manage Models follows them much better.';
       await ctx.ui.confirm({ title: verb(current.mode), message: `The AI proposed no changes to the text.\n\n${reasons}`, buttons: ['OK'] });
       return;
     }

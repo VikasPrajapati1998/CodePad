@@ -103,7 +103,7 @@ export function assertValidName(name: unknown, what: 'file' | 'folder' = 'file')
 export function requireRoot(access: AccessScope, action: string): string {
   const root = access.getApprovedRoot();
   if (root === null) {
-    return refuse('noFolder', `Open a folder first, then the assistant can ${action}.`);
+    return refuse('noFolder', `Open a folder first, then Bob can ${action}.`);
   }
   return root;
 }
@@ -144,7 +144,7 @@ export async function resolveFolderInRoot(access: AccessScope, dirPath: unknown,
 function assertSafeTarget(access: AccessScope, target: string): void {
   const ext = path.extname(target).toLowerCase();
   if (BLOCKED_EXTENSIONS.has(ext)) {
-    refuse('blockedName', `Files of type "${ext}" can be run by the system, so the assistant cannot create them.`);
+    refuse('blockedName', `Files of type "${ext}" can be run by the system, so Bob cannot create them.`);
   }
   const root = access.getApprovedRoot();
   const location = root !== null && fileAccess.isInside(root, target) ? path.relative(root, target) : target;
@@ -157,7 +157,7 @@ function assertSafeTarget(access: AccessScope, target: string): void {
     (folders.includes('.vscode') && BLOCKED_VSCODE_FILES.has(name)) ||
     (folders.includes('.idea') && (folders.includes('runconfigurations') || name === 'workspace.xml'));
   if (blocked) {
-    refuse('blockedName', 'The assistant cannot create or rename files in tool configuration locations such as .git or .vscode.');
+    refuse('blockedName', 'Bob cannot create or rename files in tool configuration locations such as .git or .vscode.');
   }
 }
 
@@ -241,7 +241,7 @@ export function createFile(access: AccessScope, filePath: unknown, content: unkn
     }
     const root = access.getApprovedRoot();
     if (root === null) {
-      refuse('noFolder', 'Open a folder first, then the assistant can create files in it.');
+      refuse('noFolder', 'Open a folder first, then Bob can create files in it.');
     }
     const real = await access.resolveAllowed(filePath);
     if (!fileAccess.isInside(root, real)) {

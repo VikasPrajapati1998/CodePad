@@ -16,13 +16,14 @@ import type {
   EngineProgress,
   EngineState,
   RewriteResultMessage,
+  SelfTestResultMessage,
   SuggestResultMessage,
   SummaryResultMessage,
   WorkerMessage,
   WorkerRequest,
 } from './aiProtocol';
 import type { ModelLog, ResolvedModel } from './modelDownloader';
-import type { ChatOutput, ChatTurn } from './aiPrompts';
+import type { ChatOutput, ChatTurn, ModelFamily } from './aiPrompts';
 import type { ChatLimits } from './chat';
 import type { RewriteMode, RewriteStats } from './rewriter';
 import type { SummaryStats } from './summarizer';
@@ -111,6 +112,8 @@ export interface ChatJobRequest {
   fileText?: string;
   history: ChatTurn[];
   output: ChatOutput;
+  /** Web sources block (untrusted data). */
+  webContext?: string;
   limits: ChatLimits;
 }
 
@@ -118,6 +121,12 @@ export interface ChatJobRequest {
 export interface ChatOutcome {
   text: string;
   warnings: string[];
+}
+
+/** Result of the model diagnostic (`message` names the reason of a failure). */
+export interface SelfTestOutcome {
+  ok: boolean;
+  message: string;
 }
 
 /** Flat settings object (`'ai.threads'` and so on). */
@@ -129,6 +138,8 @@ export interface EngineOptions {
   /** Main's verified model. */
   getModel: () => Promise<ResolvedModel | null>;
   getSettings: () => EngineSettings;
+  /** Prompt family of the model this engine loads (user models use `qwen3`). */
+  family: ModelFamily;
   log?: ModelLog;
 }
 
@@ -140,13 +151,15 @@ export interface Engine {
   summarize(job: SummaryJob, handlers?: SummaryHandlers): Promise<SummaryOutcome>;
   rewrite(job: RewriteJobRequest, handlers?: SummaryHandlers): Promise<RewriteOutcome>;
   chat(job: ChatJobRequest, handlers?: ChatHandlers): Promise<ChatOutcome>;
+  /** One short answer of the loaded model as a diagnostic; a failure is shown in the engine state (nothing is blocked). */
+  selfTest(): Promise<SelfTestOutcome>;
   preload(): Promise<void>;
   busy(): { suggest: boolean; summary: boolean };
   unload(): Promise<void>;
   dispose(): Promise<void>;
 }
 
-type ResultMessage = SuggestResultMessage | SummaryResultMessage | RewriteResultMessage | ChatResultMessage;
+type ResultMessage = SuggestResultMessage | SummaryResultMessage | RewriteResultMessage | ChatResultMessage | SelfTestResultMessage;
 
 interface PendingEntry {
   resolve: (message: ResultMessage) => void;
@@ -211,7 +224,7 @@ function defaultThreads(): number {
  *   verified model.
  * @returns Engine: state, onState, suggest, summarize, preload, busy, unload, dispose.
  */
-export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }: EngineOptions): Engine {
+export function createEngine({ workerPath, getModel, getSettings, family, log = NO_LOG }: EngineOptions): Engine {
   const listeners = new Set<(state: EngineState) => void>();
   const pending = new Map<number, PendingEntry>();
   const cache = new Map<string, CachedCompletion>();
@@ -219,7 +232,9 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
   let ready: Promise<UtilityProcess> | null = null;
   let phase: EngineState['state'] = 'off';
   let error: string | null = null;
-  let info: EngineInfo = { gpu: null, threads: null, modelId: null };
+  let info: EngineInfo = { gpu: null, threads: null, modelId: null, arch: null, hybrid: false };
+  /** Reason the built-in model failed its diagnostic (shown as the engine's error text; jobs still run). */
+  let diagnostic: string | null = null;
   let failures: number[] = [];
   let nextId = 1;
   let idleTimer: NodeJS.Timeout | undefined;
@@ -231,7 +246,7 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
 
   const snapshot = (): EngineState => ({
     state: phase === 'ready' && summaryRunning ? 'busy' : phase,
-    error,
+    error: error ?? (phase === 'off' ? null : diagnostic),
     gpu: info.gpu,
     threads: info.threads,
     modelId: info.modelId,
@@ -241,7 +256,7 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
     phase = next;
     error = nextError;
     if (next === 'off') {
-      info = { gpu: null, threads: null, modelId: null };
+      info = { gpu: null, threads: null, modelId: null, arch: null, hybrid: false };
     }
     publish();
   }
@@ -276,6 +291,7 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
       case 'summaryResult':
       case 'rewriteResult':
       case 'chatResult':
+      case 'selfTestResult':
         pending.get(data.id)?.resolve(data);
         pending.delete(data.id);
         break;
@@ -407,7 +423,7 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
       }, INIT_TIMEOUT_MS);
       proc.on('message', onInit);
     });
-    proc.postMessage({ type: 'init', modelPath: model.path, modelId: model.id, size: model.size, threads });
+    proc.postMessage({ type: 'init', modelPath: model.path, modelId: model.id, size: model.size, threads, family });
     try {
       info = { ...(await loaded) };
     } catch (loadError) {
@@ -664,6 +680,11 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
       } finally {
         signal?.removeEventListener('abort', onAbort);
       }
+    } catch (jobError) {
+      if (diagnostic !== null && codeOf(jobError) !== 'E_ABORTED' && jobError instanceof Error) {
+        jobError.message = `${jobError.message} (The model's self-test failed: ${diagnostic})`;
+      }
+      throw jobError;
     } finally {
       summaryRunning = false;
       publish();
@@ -739,11 +760,32 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
         fileText: job.fileText,
         history: job.history,
         output: job.output,
+        webContext: job.webContext,
         limits: job.limits,
       }),
       handlers
     )) as ChatResultMessage;
     return { text: result.text, warnings: result.warnings };
+  }
+
+  /**
+   * Asks the loaded model one short question once as a diagnostic. A failure is kept as the engine's error text and
+   * appended to the error of a failing job; it never stops anything.
+   * @returns Whether the model answered, and the reason when it did not.
+   */
+  async function selfTest(): Promise<SelfTestOutcome> {
+    try {
+      const result = (await runTextJob((id) => ({ type: 'selfTest', id }))) as SelfTestResultMessage;
+      diagnostic = result.ok ? null : result.message;
+      if (!result.ok) {
+        log.warn(`AI engine self-test failed: ${result.message}`);
+      }
+      publish();
+      return { ok: result.ok, message: result.message };
+    } catch (testError) {
+      // The engine could not run the test at all (not installed, failed to start, cancelled): not a diagnostic result.
+      return { ok: false, message: messageOf(testError) };
+    }
   }
 
   return {
@@ -756,6 +798,7 @@ export function createEngine({ workerPath, getModel, getSettings, log = NO_LOG }
     summarize,
     rewrite,
     chat,
+    selfTest,
     /** Loads the model in the background so the first suggestion or summary does not wait for it. */
     async preload(): Promise<void> {
       if (disposed) {

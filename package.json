@@ -1,18 +1,20 @@
 {
   "name": "codepad",
   "productName": "CodePad",
-  "version": "1.6.0",
+  "version": "1.6.4",
   "description": "A fast, lightweight code and text editor for all kinds of files.",
   "author": "CodePad",
   "main": "dist/main.js",
   "scripts": {
     "build": "node scripts/build.mts",
+    "build:obscura": "node scripts/build-obscura.mts",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.scripts.json",
     "start": "npm run build && electron .",
     "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
-    "dist:win": "npm run build && electron-builder --win -c.directories.output=installers/Windows",
-    "dist:mac": "npm run build && electron-builder --mac --x64 --arm64 -c.directories.output=installers/MacOS",
-    "dist:linux": "npm run build && electron-builder --linux -c.directories.output=installers/Linux"
+    "smoke": "npm run build && node --test dist/tests/smoke.test.js",
+    "dist:win": "npm run build && npm run build:obscura &&electron-builder --win -c.directories.output=installers/Windows",
+    "dist:mac": "npm run build && npm run build:obscura &&electron-builder --mac --x64 --arm64 -c.directories.output=installers/MacOS",
+    "dist:linux": "npm run build && npm run build:obscura &&electron-builder --linux -c.directories.output=installers/Linux"
   },
   "license": "MIT",
   "config": {
@@ -49,6 +51,8 @@
       "!dist/scripts/**",
       "!dist/tests/**",
       "NOTICE",
+      "third_party/obscura/LICENSE",
+      "third_party/obscura/Cargo.lock",
       "node_modules/monaco-editor/min/**",
       "node_modules/iconv-lite/**",
       "node_modules/safer-buffer/**",
@@ -192,6 +196,12 @@
           "from": "build/bin/codepad.cmd",
           "to": "bin/codepad.cmd"
         }
+      ],
+      "extraResources": [
+        {
+          "from": "resources/obscura/win32-${arch}",
+          "to": "obscura"
+        }
       ]
     },
     "nsis": {
@@ -216,6 +226,10 @@
         {
           "from": "build/bin/codepad",
           "to": "bin/codepad"
+        },
+        {
+          "from": "resources/obscura/darwin-${arch}",
+          "to": "obscura"
         }
       ]
     },
@@ -232,6 +246,12 @@
         {
           "from": "build/bin/codepad",
           "to": "bin/codepad"
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "resources/obscura/linux-${arch}",
+          "to": "obscura"
         }
       ]
     },

@@ -41,3 +41,7 @@ $RECYCLE.BIN/
 # AI model files (downloaded at install or first launch, never committed)
 *.gguf
 *.gguf.part
+
+# Obscura headless browser: Rust build output and staged binaries (built by npm run build:obscura)
+.build/
+resources/obscura/

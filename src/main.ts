@@ -3,18 +3,22 @@ import type { FileFilter, IpcMainEvent, IpcMainInvokeEvent, MessageBoxOptions, R
 import fs from 'fs';
 import path from 'path';
 import * as chatFiles from './chatFiles';
+import { createChatStore } from './chatStore';
 import { createGrammarService } from './grammarOnline';
-import { errorCode, errorMessage } from './errorUtils';
+import { errorMessage } from './errorUtils';
 import * as fileAccess from './fileAccess';
 import * as fileTransfer from './fileTransfer';
 import type { AccessScope } from './fileAccess';
 import type { FileWatcher } from './fileWatcher';
 import { createLargeFiles } from './largeFile';
 import * as menuBuilder from './menuBuilder';
+import { BUILTIN_MODEL_KEY, INSTALL_EXIT, installExitCode } from './modelCatalog';
 import * as sessionStore from './sessionStore';
 import * as settingsStore from './settingsStore';
 import * as textCodec from './textCodec';
 import * as userStore from './userStore';
+import { createWebTool } from './webTool';
+import * as webUrl from './webUrl';
 
 /** Loads an optional main-side module; a missing or broken one is logged and its features stay off. */
 function optionalRequire<T>(name: string): T | null {
@@ -78,6 +82,47 @@ const grammarService = createGrammarService(async (host, characters) => {
   return response === 1;
 });
 
+/**
+ * Bob's web tool (Obscura child processes). The consent is asked here, modal to the calling window, once per window
+ * and session; the renderer cannot answer or skip it.
+ */
+const chatStore = createChatStore(userStore);
+const webTool = createWebTool({
+  getSettings: () => settingsStore.get(),
+  confirm: async (owner, maxPages) => {
+    const target = windows.get(owner);
+    if (!target || target.window.isDestroyed()) {
+      return false;
+    }
+    const searxng = webUrl.normalizeSearxngBase(settingsStore.get()['web.searxngUrl']);
+    const engines = searxng
+      ? `Searches go to your SearXNG server (${sanitizeForDialog(searxng, MAX_DIALOG_URL)}), and to DuckDuckGo (html.duckduckgo.com) and Wikipedia (en.wikipedia.org) when it finds nothing`
+      : 'Searches go to DuckDuckGo (html.duckduckgo.com) and Wikipedia (en.wikipedia.org)';
+    const { response } = await showMessageBox(target, {
+      type: 'question',
+      buttons: ['Cancel', 'Allow for this session'],
+      defaultId: 0,
+      cancelId: 0,
+      message: 'Allow Bob to search the web?',
+      detail:
+        `Your search text and the addresses of the pages Bob opens leave this computer. ${engines}; Bob then opens up ` +
+        `to ${maxPages} result page(s), or a page you name, directly from its website. Local and private network ` +
+        'addresses are blocked, and page text is only read, never trusted as instructions. CodePad stores nothing. ' +
+        'You are asked once per window and session; turn web access off at any time in Settings (Web access).',
+    });
+    return response === 1;
+  },
+  appVersion: app.getVersion(),
+  binaryDirs: () => {
+    const platformDir = `${process.platform}-${process.arch}`;
+    return app.isPackaged
+      ? [path.join(process.resourcesPath, 'obscura')]
+      : [path.join(app.getAppPath(), 'resources', 'obscura', platformDir)];
+  },
+  tempRoot: () => path.join(app.getPath('userData'), 'web-tmp'),
+  log: { warn: (message) => console.warn(message) },
+});
+
 /** Sessions of the large-file reader (opaque handles bound to the window that opened them). */
 const largeFiles = createLargeFiles({
   resolveAllowed: async (owner, p) => {
@@ -104,17 +149,9 @@ type ChannelHandler<C extends keyof CpIpcChannels> = (
   ...args: CpIpcChannels[C]['args']
 ) => CpIpcChannels[C]['result'] | Promise<CpIpcChannels[C]['result']>;
 
-// `--install-model [--silent]` (run by the Windows installer) only downloads the AI model and exits.
+// `--install-model [--silent]` (run by the Windows installer) only downloads the two AI models and exits.
 const INSTALL_MODE = process.argv.includes('--install-model');
 const INSTALL_SILENT = process.argv.includes('--silent');
-const INSTALL_EXIT = Object.freeze({ OK: 0, OTHER: 1, CANCELLED: 2, OFFLINE: 3, INTEGRITY: 4, DISK: 5, LOCKED: 6 });
-const INSTALL_EXIT_BY_CODE: Readonly<Record<string, number>> = Object.freeze({
-  cancelled: INSTALL_EXIT.CANCELLED,
-  offline: INSTALL_EXIT.OFFLINE,
-  integrity: INSTALL_EXIT.INTEGRITY,
-  disk: INSTALL_EXIT.DISK,
-  locked: INSTALL_EXIT.LOCKED,
-});
 const INSTALL_LOCK_WAIT_MS = 30 * 60 * 1000;
 const INSTALL_WATCHDOG_MS = 15 * 1000;
 const AI_DISPOSE_TIMEOUT_MS = 5000;
@@ -360,6 +397,7 @@ function createAppWindow({ ownsSession = false }: { ownsSession?: boolean } = {}
     if (findInFiles) {
       findInFiles.cancelOwner(id);
     }
+    webTool.cancelOwner(id);
     if (ai) {
       ai.onWindowClosed(id);
     }
@@ -387,6 +425,7 @@ function aiSettingsView(): SettingsValues {
 function onSettingsChanged(): void {
   rebuildMenu();
   broadcast('settings:changed', settingsStore.get());
+  webTool.onSettingsChanged(settingsStore.get());
   if (ai) {
     ai.onSettingsChanged(aiSettingsView());
   }
@@ -692,6 +731,50 @@ function sanitizeSaveOptions(options: unknown): { filters: FileFilter[] | undefi
   };
 }
 
+/** True while a SearXNG confirmation is open (a second request meanwhile is dropped, keeping the old value). */
+let searxngPromptOpen = false;
+
+/**
+ * Main's trust decision for `web.searxngUrl`, the one setting that may point the web tool at a private/LAN host:
+ * the value must pass `normalizeSearxngBase`, and a new non-empty address is stored only after a native Allow/Cancel
+ * dialog (modal to the calling window) that shows it. Clearing it needs no dialog. An invalid, refused or concurrent
+ * change is removed from the patch, so the old value stays; every other key passes through unchanged.
+ */
+async function confirmWebSettings(target: AppWindow, patch: unknown): Promise<unknown> {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.hasOwn(patch, 'web.searxngUrl')) {
+    return patch;
+  }
+  const { 'web.searxngUrl': raw, ...rest } = patch as Record<string, unknown>;
+  const next = webUrl.normalizeSearxngBase(raw);
+  const current = settingsStore.get()['web.searxngUrl'];
+  if (next === null || next === current) {
+    return rest;
+  }
+  if (next === '') {
+    return { ...rest, 'web.searxngUrl': '' };
+  }
+  if (searxngPromptOpen) {
+    return rest;
+  }
+  searxngPromptOpen = true;
+  try {
+    const { response } = await showMessageBox(target, {
+      type: 'warning',
+      buttons: ['Cancel', 'Allow'],
+      defaultId: 0,
+      cancelId: 0,
+      message: 'Use this SearXNG server for web searches?',
+      detail:
+        `${sanitizeForDialog(next, MAX_DIALOG_URL)}\n\nBob will send your search text to this address (it may be on your ` +
+        'own computer or local network) with one fixed request: GET <address>search?q=...&format=json. Only allow a ' +
+        'server you run or trust. If you did not just enter this address in Settings, choose Cancel.',
+    });
+    return response === 1 ? { ...rest, 'web.searxngUrl': next } : rest;
+  } finally {
+    searxngPromptOpen = false;
+  }
+}
+
 // ---------- IPC ----------
 
 /** The calling app window; throws for any sender that is not the main frame of a registered window. */
@@ -905,9 +988,9 @@ function registerIpc(): void {
   });
 
   handle('settings:get', () => ({ values: settingsStore.get(), fresh: settingsStore.isFresh() }));
-  handle('settings:set', (_target, patch) => {
+  handle('settings:set', async (target, patch) => {
     console.info(`[settings] patch from the window: ${patch && typeof patch === 'object' ? Object.keys(patch).join(', ') : '?'}`);
-    return settingsStore.patch(patch);
+    return settingsStore.patch(await confirmWebSettings(target, patch));
   });
   handle('commands:table', () => menuBuilder.effectiveTable(settingsStore.get().keybindings));
 
@@ -985,6 +1068,18 @@ function registerIpc(): void {
   handle('grammar:check', (_target, text) => grammarService.check(text));
   handle('spell:check', (_target, words) => (spellcheck ? spellcheck.check(words) : { misspelled: [] }));
   handle('spell:addWord', (_target, word) => (spellcheck ? spellcheck.addWord(word) : { ok: false }));
+
+  // Web tool: every call is checked in webTool.ts (setting, consent, URL/DNS rules, rate limit) for the calling window.
+  handle('web:search', (target, query, options) => webTool.search(target.id, query, options));
+  handle('web:fetch', (target, webTarget, options) => webTool.fetch(target.id, webTarget, options));
+  handle('web:cancel', (target, jobId) => webTool.cancel(target.id, jobId));
+  handle('web:status', (target) => webTool.status(target.id));
+
+  // Saved Bob conversations: user level (shared by all windows), validated and signed in chatStore.ts.
+  handle('chats:list', () => chatStore.list());
+  handle('chats:load', (_target, id) => chatStore.load(id));
+  handle('chats:save', (_target, session) => chatStore.save(session));
+  handle('chats:delete', (_target, id) => chatStore.remove(id));
 
   ipcMain.on('app:ready', (event) => {
     const target = senderWindow(event);
@@ -1129,7 +1224,7 @@ function disposeAi(): void {
 function createInstallWindow(): BrowserWindow {
   const window = new BrowserWindow({
     width: 460,
-    height: 200,
+    height: 230,
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -1152,15 +1247,24 @@ function createInstallWindow(): BrowserWindow {
   return window;
 }
 
-/** The install-mode fields of a model status that the progress window needs. */
-function installProgress(status: CpAiModelStatus): Omit<CpAiModelStatus, 'modelId'> {
+/** The fields of a model status that the progress window needs. */
+function installProgress(status: CpAiModelStatus): CpInstallProgress {
   const { state, bytes, total, bytesPerSec, etaSec, external, error } = status;
   return { state, bytes, total, bytesPerSec, etaSec, external, error };
 }
 
+/** The `code` of a thrown value when it carries one (a ModelError of the downloader). */
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return undefined;
+}
+
 /**
  * Downloads the AI model for the installer. Resolves with the process exit code:
- * 0 ready, 2 cancelled, 3 offline, 4 integrity, 5 disk space, 6 locked by another process for too long, 1 other.
+ * 0 ready, 2 cancelled, 3 offline, 4 integrity, 5 disk space, 6 locked by another process for too long, 1 other
+ * (see `installExitCode`).
  */
 async function installModel(): Promise<number> {
   const modelDownloader = optionalRequire<typeof import('./modelDownloader')>('./modelDownloader');
@@ -1169,7 +1273,7 @@ async function installModel(): Promise<number> {
   }
   const modelsDir = path.join(app.getPath('userData'), 'models');
   await fs.promises.mkdir(modelsDir, { recursive: true, mode: 0o700 });
-  const manager = modelDownloader.createModelManager({ modelsDir, appVersion: app.getVersion(), log: aiLog });
+  const manager = modelDownloader.createModelManager({ modelsDir, appVersion: app.getVersion(), modelKey: BUILTIN_MODEL_KEY, log: aiLog });
   let installWindow: BrowserWindow | null = null;
   let cancelled = false;
   let finished = false;
@@ -1192,7 +1296,9 @@ async function installModel(): Promise<number> {
     if (!INSTALL_SILENT) {
       const created = createInstallWindow();
       installWindow = created;
-      created.webContents.on('did-finish-load', () => created.webContents.send('install:progress', installProgress(manager.status())));
+      created.webContents.on('did-finish-load', () =>
+        created.webContents.send('install:progress', installProgress(manager.status())),
+      );
       created.on('closed', () => {
         if (!finished) {
           cancel();
@@ -1220,9 +1326,8 @@ async function installModel(): Promise<number> {
     const download = manager.start().then(
       () => INSTALL_EXIT.OK,
       (error: unknown) => {
-        const code = errorCode(error);
-        console.error(`The model download failed (${code ? code : 'unknown'}).`);
-        return (code && INSTALL_EXIT_BY_CODE[code]) || INSTALL_EXIT.OTHER;
+        console.error(`The model download failed (${errorMessage(error)}).`);
+        return installExitCode(errorCodeOf(error));
       },
     );
     const code = await Promise.race([download, lockedTooLong]);
@@ -1341,6 +1446,7 @@ if (INSTALL_MODE) {
     if (findInFiles) {
       findInFiles.cancelAll();
     }
+    webTool.dispose();
     largeFiles.dispose().catch((error: unknown) => console.error(`Could not close large files: ${errorMessage(error)}`));
     if (ai && !aiDisposed) {
       // Quitting resumes once the AI worker and download have shut down.

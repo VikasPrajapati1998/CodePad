@@ -8,7 +8,7 @@ if [ "$1" != "install" ]; then
   exit 0
 fi
 
-PROBE="https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
+PROBE="https://registry.ollama.ai/v2/library/qwen3.5/blobs/sha256:889ea3b9143cdc32146c7d530ce5f3d452ec18069086f6f4167ce9ae72a9691f"
 
 if command -v curl >/dev/null 2>&1; then
   if curl -fsSI --max-time 20 "$PROBE" >/dev/null 2>&1; then
@@ -22,5 +22,5 @@ else
   exit 0
 fi
 
-echo "CodePad: the AI model download server could not be reached; it will be downloaded on first start once you are online." >&2
+echo "CodePad: the AI model download server could not be reached; the AI model (Qwen3.5-0.8B, about 0.8 GB) will be downloaded on first start once you are online." >&2
 exit 0

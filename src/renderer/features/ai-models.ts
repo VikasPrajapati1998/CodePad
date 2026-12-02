@@ -4,7 +4,7 @@
 // textContent. All work happens in the main process behind ctx.ai.models.
 (() => {
   const KIND_LABELS: Record<CpAiModelKind, string> = {
-    builtin: 'Built-in Qwen3 (default)',
+    builtin: 'Built-in Qwen3.5 (default)',
     'gguf-file': 'Local file (.gguf)',
     'ollama-registry': 'Ollama registry (name:tag)',
     huggingface: 'Hugging Face free API',

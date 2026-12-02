@@ -731,8 +731,8 @@
       dirty: false,
       autoDetect: autoDetect ?? !filePath,
       detectTimer: null,
-      // Read Mode is the default of a file opened from disk; untitled and empty files start in Edit Mode.
-      persist: newPersist({ readOnly: filePath !== null && content !== '', ...persist }),
+      // Read Mode is the default of a file opened from disk; untitled and empty (or blank) files start in Edit Mode.
+      persist: newPersist({ readOnly: filePath !== null && content.trim() !== '', ...persist }),
       diskStat,
       large: large ?? null,
     };
@@ -2423,6 +2423,8 @@
       reload: reloadTab,
       detectEol,
       changed: () => renderTabs(),
+      fileGone: markFileGone,
+      closeFromUi: closeTabFromUi,
       forceDirty,
       decorate: (fn) => tabDecorators.push(fn),
       onContextMenu: (fn) => {
@@ -2453,6 +2455,7 @@
       trash: (filePath) => api.files.trash(filePath),
       move: (filePath, destDir) => api.files.move(filePath, destDir),
       mkdir: (parentDir, name) => api.files.mkdir(parentDir, name),
+      copy: (paths, destDir) => api.files.copy(paths, destDir),
       recent: Object.freeze({
         list: async () => (await api.recent.list()).map(({ path, name }) => ({ path, name })),
         add: (filePath) => api.recent.add(filePath),

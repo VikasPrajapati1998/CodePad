@@ -14,7 +14,7 @@ import type {
   Token,
 } from 'node-llama-cpp' with { 'resolution-mode': 'import' };
 import * as prompts from './aiPrompts';
-import type { PromptSpec } from './aiPrompts';
+import type { GenTask, ModelFamily, PromptSpec, UntrustedGen } from './aiPrompts';
 import { TEXT_JOB_CONTEXT_TOKENS } from './aiProtocol';
 import type { EngineInfo, WorkerMessage, WorkerRequest } from './aiProtocol';
 
@@ -34,29 +34,6 @@ interface ErrorLike {
   message?: unknown;
 }
 
-/** Generation options as received from main: every field is re-validated before use. */
-interface UntrustedGen {
-  maxTokens?: unknown;
-  temperature?: unknown;
-  topK?: unknown;
-  topP?: unknown;
-  minP?: unknown;
-  seed?: unknown;
-  repeatPenalty?: { penalty?: unknown; lastTokens?: unknown } | null;
-  stop?: unknown;
-}
-
-interface SanitizedGen {
-  maxTokens: number;
-  temperature: number;
-  topK: number;
-  topP: number;
-  minP: number;
-  seed: number;
-  repeatPenalty: { penalty: number; lastTokens: number } | false;
-  stop: string[];
-}
-
 /** A context with one long-lived sequence and the completion helper bound to it. */
 interface Slot {
   context: LlamaContext;
@@ -72,6 +49,7 @@ interface CompletionResult {
 }
 
 type InitRequest = Extract<WorkerRequest, { type: 'init' }>;
+type SelfTestRequest = Extract<WorkerRequest, { type: 'selfTest' }>;
 type SuggestRequest = Extract<WorkerRequest, { type: 'suggest' }>;
 type SummarizeRequest = Extract<WorkerRequest, { type: 'summarize' }>;
 type RewriteRequest = Extract<WorkerRequest, { type: 'rewrite' }>;
@@ -110,8 +88,8 @@ type ChatRequest = Extract<WorkerRequest, { type: 'chat' }>;
 process.env.NODE_LLAMA_CPP_SKIP_DOWNLOAD = 'true';
 process.env.NODE_LLAMA_CPP_LOG_LEVEL = 'error';
 
-// 2048 tokens hold header + scope + a 2000-char window + up to 128 generated tokens; the KV cache of Qwen3-0.6B costs
-// about 112 KiB per token (28 layers x 8 KV heads x 128 x 2 x 2 bytes), so this slot grows from ~112 MiB to ~224 MiB.
+// 2048 tokens hold header + scope + a 2000-char window + up to 128 generated tokens; the KV cache of a small model
+// costs on the order of 100 KiB per token, so this slot grows by a few hundred MiB at most.
 const SUGGEST_CONTEXT = 2048;
 const SUMMARY_CONTEXT = TEXT_JOB_CONTEXT_TOKENS;
 // Chat streaming: at most one partial-text message per interval, and only when the text grew.
@@ -120,6 +98,8 @@ const TRIM_STEP_TOKENS = 64;
 const SAFETY_TOKENS = 16;
 const MAX_RAW_CHARS = 40000;
 const MAX_CHAT_CHARS = 60000;
+/** Same limit as aiIpc.ts (web sources block of a chat request). */
+const MAX_CHAT_WEB_CHARS = 24000;
 const MAX_SUMMARY_CHARS = 2000000;
 const MAX_NAME_CHARS = 200;
 const MAX_ERROR_CHARS = 200;
@@ -140,6 +120,9 @@ let model: LlamaModel | null = null;
 let suggestSlot: Slot | null = null;
 let initializing: Promise<EngineInfo> | null = null;
 let engineThreads = 1;
+let family: ModelFamily = 'qwen3';
+/** The loaded model is a hybrid recurrent one (see HYBRID_ARCHITECTURES). */
+let hybrid = false;
 
 const send = (message: WorkerMessage): void => parent.postMessage(message);
 
@@ -176,30 +159,6 @@ function codeOf(error: unknown): string {
   return name === 'AbortError' ? 'E_ABORTED' : 'E_ENGINE';
 }
 
-function clamp(value: unknown, min: number, max: number, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
-}
-
-/** Re-builds generation options from validated, clamped fields only. */
-function sanitizeGen(gen: UntrustedGen | null | undefined): SanitizedGen {
-  const penalty = gen?.repeatPenalty;
-  const stop = Array.isArray(gen?.stop)
-    ? (gen.stop as unknown[]).filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length <= 40).slice(0, 12)
-    : [];
-  return {
-    maxTokens: Math.round(clamp(gen?.maxTokens, 1, 1024, 32)),
-    temperature: clamp(gen?.temperature, 0, 2, 0.3),
-    topK: Math.round(clamp(gen?.topK, 0, 200, 20)),
-    topP: clamp(gen?.topP, 0, 1, 0.9),
-    minP: clamp(gen?.minP, 0, 1, 0),
-    seed: Math.round(clamp(gen?.seed, 0, 2 ** 31 - 1, 0)),
-    repeatPenalty: penalty
-      ? { penalty: clamp(penalty.penalty, 1, 2, 1.1), lastTokens: Math.round(clamp(penalty.lastTokens, 0, 256, 64)) }
-      : false,
-    stop,
-  };
-}
-
 /** Plain strings plus, for template tags, the special-token form so both spellings stop generation. */
 function stopTriggers(stop: string[]): (string | InstanceType<NodeLlama['LlamaText']>)[] {
   const { LlamaText, SpecialTokensText } = requireEngine();
@@ -214,9 +173,10 @@ function noThinkBias(): InstanceType<NodeLlama['TokenBias']> {
   return new TokenBias(requireModel().tokenizer).set(new LlamaText(new SpecialTokensText('<think>')), 'never');
 }
 
-function tokenizeSpec(spec: PromptSpec): Token[] {
+function tokenizeSpec(rawSpec: PromptSpec): Token[] {
   const { LlamaText, SpecialTokensText } = requireEngine();
   const loaded = requireModel();
+  const spec = prompts.specForFamily(rawSpec, family);
   if (spec?.kind === 'raw' && typeof spec.text === 'string' && spec.text.length <= MAX_RAW_CHARS) {
     return loaded.tokenize(spec.text, false);
   }
@@ -232,7 +192,7 @@ function tokenizeSpec(spec: PromptSpec): Token[] {
 }
 
 /**
- * Runs one completion on a long-lived sequence (the unchanged prefix is not re-evaluated).
+ * Runs one completion on a long-lived sequence (the unchanged prefix is not re-evaluated; a hybrid model starts empty).
  * Resolves `{text, stopReason}`; throws AbortError when `signal` aborts, E_PROMPT_TOO_LONG when the prompt does not fit
  * (or, with `trimToFit`, drops the oldest tokens in steps so the kept window stays stable).
  * `onText` receives the whole text generated so far after each chunk (not after a detected loop).
@@ -242,13 +202,18 @@ async function complete(
   spec: PromptSpec,
   genInput: UntrustedGen | null | undefined,
   signal: AbortSignal,
-  { trimToFit = false, onText }: { trimToFit?: boolean; onText?: (text: string) => void } = {}
+  { task, trimToFit = false, onText }: { task: GenTask; trimToFit?: boolean; onText?: (text: string) => void }
 ): Promise<CompletionResult> {
-  const gen = sanitizeGen(genInput);
+  const gen = prompts.sanitizeGen({ ...genInput, ...prompts.genProfile(family, task) });
   let tokens = tokenizeSpec(spec);
+  // A hybrid model has no per-token cache to trim or shift: every call starts from an empty sequence, and a prompt
+  // that does not fit is refused instead of being cut.
+  if (hybrid) {
+    await slot.sequence.clearHistory();
+  }
   const budget = slot.sequence.contextSize - gen.maxTokens - SAFETY_TOKENS;
   if (tokens.length > budget) {
-    if (!trimToFit) {
+    if (!trimToFit || hybrid) {
       throw Object.assign(new Error('The prompt is too long for the AI context.'), { code: 'E_PROMPT_TOO_LONG' });
     }
     tokens = tokens.slice(Math.ceil((tokens.length - budget) / TRIM_STEP_TOKENS) * TRIM_STEP_TOKENS);
@@ -312,12 +277,46 @@ async function disposeSlot(slot: Slot | null): Promise<void> {
   }
 }
 
-async function loadEngine({ modelPath, size, threads }: { modelPath: string; size: number; threads: number }): Promise<EngineInfo> {
+/** Architectures whose context is recurrent state (no per-token cache): reuse and shifting are impossible. */
+const HYBRID_ARCHITECTURES: ReadonlySet<string> = new Set(['qwen35', 'qwen35moe', 'qwen3next', 'mamba', 'mamba2', 'rwkv6', 'rwkv7', 'jamba', 'falcon-h1']);
+
+/** The tokens the chat template relies on: each must be exactly one token for the model to follow it. */
+const TEMPLATE_TOKENS: readonly string[] = Object.freeze(['<|im_start|>', '<|im_end|>', '<think>', '</think>']);
+
+/** `general.architecture` of the loaded model, or null. */
+function architectureOf(loaded: LlamaModel): string | null {
+  const info: { metadata?: { general?: { architecture?: unknown } } } = loaded.fileInfo;
+  const arch = info.metadata?.general?.architecture;
+  return typeof arch === 'string' ? arch : null;
+}
+
+/** Fails the load, with a message that names the token, when a template token is not a single token. */
+function checkTemplateTokens(loaded: LlamaModel): void {
+  for (const token of TEMPLATE_TOKENS) {
+    const count = loaded.tokenize(token, true).length;
+    if (count !== 1) {
+      throw new Error(`The model cannot be used: "${token}" is ${count} tokens instead of one.`);
+    }
+  }
+}
+
+async function loadEngine({
+  modelPath,
+  size,
+  threads,
+  modelFamily,
+}: {
+  modelPath: string;
+  size: number;
+  threads: number;
+  modelFamily: ModelFamily;
+}): Promise<EngineInfo> {
   const stat = await fs.stat(modelPath);
   if (!stat.isFile() || stat.size !== size) {
     throw new Error('The model file is missing or has an unexpected size.');
   }
   engineThreads = threads;
+  family = modelFamily;
   const marks: [string, number][] = [['start', performance.now()]];
   const mark = (label: string): void => {
     marks.push([label, performance.now()]);
@@ -355,6 +354,12 @@ async function loadEngine({ modelPath, size, threads }: { modelPath: string; siz
     llama = await lib.getLlama({ ...options, gpu: false });
     model = await llama.loadModel({ modelPath, gpuLayers: 0, useMmap: true });
   }
+  const arch = architectureOf(requireModel());
+  hybrid = family === 'qwen35' || (arch !== null && HYBRID_ARCHITECTURES.has(arch));
+  if (family === 'qwen35') {
+    send({ type: 'step', label: 'tokens' });
+    checkTemplateTokens(requireModel());
+  }
   send({ type: 'step', label: 'context' });
   const slot = await createSlot(SUGGEST_CONTEXT, threads);
   suggestSlot = slot;
@@ -367,24 +372,25 @@ async function loadEngine({ modelPath, size, threads }: { modelPath: string; siz
   const timings = Object.fromEntries(
     marks.slice(1).map(([label, at], index): [string, number] => [label, Math.round(at - marks[index][1])]),
   );
-  return { gpu: gpu ? 'metal' : null, threads, modelId: null, timings };
+  return { gpu: gpu ? 'metal' : null, threads, modelId: null, arch, hybrid, timings };
 }
 
 async function handleInit(message: InitRequest): Promise<void> {
-  const { modelPath, modelId, size, threads } = message;
+  const { modelPath, modelId, size, threads, family: modelFamily } = message;
   if (
     typeof modelPath !== 'string' ||
     typeof modelId !== 'string' ||
     !Number.isSafeInteger(size) ||
     !Number.isInteger(threads) ||
     threads < 1 ||
-    threads > 64
+    threads > 64 ||
+    (modelFamily !== 'qwen3' && modelFamily !== 'qwen35')
   ) {
     send({ type: 'initError', message: 'Invalid init message.' });
     return;
   }
   if (!initializing) {
-    initializing = loadEngine({ modelPath, size, threads });
+    initializing = loadEngine({ modelPath, size, threads, modelFamily });
   }
   try {
     const info = await initializing;
@@ -406,7 +412,7 @@ async function handleSuggest({ id, prompt, gen }: SuggestRequest): Promise<void>
     if (!suggestSlot) {
       throw new Error('The AI engine is not loaded.');
     }
-    const { text, stopReason } = await complete(suggestSlot, prompt, gen, controller.signal, { trimToFit: true });
+    const { text, stopReason } = await complete(suggestSlot, prompt, gen, controller.signal, { task: 'suggest', trimToFit: true });
     send({ type: 'suggestResult', id, text, stopReason });
   } catch (error) {
     send({ type: 'error', id, code: codeOf(error), message: messageOf(error).slice(0, MAX_ERROR_CHARS) });
@@ -446,7 +452,7 @@ async function handleSummarize({ id, text, name, style, chunkTokens, modelLabel 
       prompts,
       signal: controller.signal,
       complete: async (spec, gen) => {
-        const { text: output } = await complete(created, spec, gen, controller.signal);
+        const { text: output } = await complete(created, spec, gen, controller.signal, { task: 'summary' });
         return `${spec.assistantPrefix ?? ''}${output}`;
       },
       onProgress: (progress) =>
@@ -509,7 +515,7 @@ async function handleRewrite({ id, text, mode, instruction, hint, languageId, ch
       maxOutputTokens,
       signal: controller.signal,
       complete: async (spec, gen) => {
-        const { text: output, stopReason, firstToken } = await complete(created, spec, gen, controller.signal);
+        const { text: output, stopReason, firstToken } = await complete(created, spec, gen, controller.signal, { task: mode === 'grammar' ? 'grammar' : 'rewrite' });
         if (output.trim() === '') {
           // Lets the rewriter name why generation produced nothing (it retries with a shorter prompt).
           throw Object.assign(new Error(`generation stopped by "${stopReason}" before any text (first token: ${JSON.stringify(firstToken ?? "none")})`), { code: 'E_EMPTY' });
@@ -529,7 +535,7 @@ async function handleRewrite({ id, text, mode, instruction, hint, languageId, ch
 }
 
 /** Chat request (chat.ts) on a fresh summary-sized context; the file is cut to the limits main computed. */
-async function handleChat({ id, instruction, hint, fileName, fileText, history, output, limits }: ChatRequest): Promise<void> {
+async function handleChat({ id, instruction, hint, fileName, fileText, history, output, webContext, limits }: ChatRequest): Promise<void> {
   const controller = startJob(id);
   let slot: Slot | null = null;
   try {
@@ -541,6 +547,7 @@ async function handleChat({ id, instruction, hint, fileName, fileText, history, 
       !isValidHint(hint) ||
       (fileName !== undefined && (typeof fileName !== 'string' || fileName.length > MAX_NAME_CHARS)) ||
       (fileText !== undefined && (typeof fileText !== 'string' || fileText.length > MAX_CHAT_CHARS)) ||
+      (webContext !== undefined && (typeof webContext !== 'string' || webContext.length > MAX_CHAT_WEB_CHARS)) ||
       !Array.isArray(history) ||
       history.length > MAX_CHAT_HISTORY ||
       !history.every(
@@ -570,6 +577,7 @@ async function handleChat({ id, instruction, hint, fileName, fileText, history, 
       fileText,
       history,
       output,
+      webContext,
       limits,
       signal: controller.signal,
       complete: async (spec, gen) => {
@@ -587,7 +595,7 @@ async function handleChat({ id, instruction, hint, fileName, fileText, history, 
             send({ type: 'partial', id, text });
           }
         };
-        const { text: answer, stopReason, firstToken } = await complete(created, spec, gen, controller.signal, { onText });
+        const { text: answer, stopReason, firstToken } = await complete(created, spec, gen, controller.signal, { task: output === 'answer' ? 'chat' : 'edit', onText });
         if (answer.trim() === '') {
           throw Object.assign(new Error(`generation stopped by "${stopReason}" before any text (first token: ${JSON.stringify(firstToken ?? "none")})`), { code: 'E_EMPTY' });
         }
@@ -597,6 +605,30 @@ async function handleChat({ id, instruction, hint, fileName, fileText, history, 
     send({ type: 'chatResult', id, text: result.text, warnings: result.warnings });
   } catch (error) {
     send({ type: 'error', id, code: codeOf(error), message: messageOf(error).slice(0, MAX_ERROR_CHARS) });
+  } finally {
+    jobs.delete(id);
+    await disposeSlot(slot).catch(() => {});
+  }
+}
+
+/** One short answer on a fresh text context: a diagnostic of the loaded model (empty or "thinking" output fails it). */
+async function handleSelfTest({ id }: SelfTestRequest): Promise<void> {
+  const controller = startJob(id);
+  let slot: Slot | null = null;
+  try {
+    if (!model) {
+      throw new Error('The AI engine is not loaded.');
+    }
+    const created = await createSlot(SUMMARY_CONTEXT, engineThreads);
+    slot = created;
+    const spec: PromptSpec = { kind: 'chat', system: 'You are a helpful assistant.', user: 'Reply with the single word OK.', assistantPrefix: '' };
+    const gen = { maxTokens: 16, temperature: 0, topK: 1, topP: 1, minP: 0, seed: 1, repeatPenalty: null, stop: ['<|im_end|>', '<|im_start|>'] };
+    const { text } = await complete(created, spec, gen, controller.signal, { task: 'edit' });
+    const answer = text.trim();
+    const ok = answer !== '' && !/<\/?think>/.test(answer);
+    send({ type: 'selfTestResult', id, ok, message: ok ? 'The model answered.' : answer === '' ? 'The model returned no text.' : 'The model answered with a thinking block.' });
+  } catch (error) {
+    send({ type: 'selfTestResult', id, ok: false, message: messageOf(error).slice(0, MAX_ERROR_CHARS) });
   } finally {
     jobs.delete(id);
     await disposeSlot(slot).catch(() => {});
@@ -622,6 +654,9 @@ parent.on('message', ({ data }) => {
   switch (data?.type) {
     case 'init':
       handleInit(data);
+      break;
+    case 'selfTest':
+      handleSelfTest(data);
       break;
     case 'suggest':
       handleSuggest(data);

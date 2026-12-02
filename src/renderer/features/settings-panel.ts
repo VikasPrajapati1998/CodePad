@@ -24,7 +24,7 @@
 
   type TabSizeMap = Record<string, number | string>;
 
-  const CATEGORIES = ['Editor', 'Display', 'Files & Encoding', 'Auto-save', 'Search', 'Tabs', 'AI', 'Shortcuts', 'Clipboard'];
+  const CATEGORIES = ['Editor', 'Display', 'Files & Encoding', 'Auto-save', 'Search', 'Tabs', 'AI', 'Web', 'Shortcuts', 'Clipboard'];
   const PREFIX_CATEGORY: Record<string, string> = {
     editor: 'Editor',
     files: 'Files & Encoding',
@@ -33,7 +33,8 @@
     clipboard: 'Clipboard',
     tabs: 'Tabs',
     spell: 'Editor',
-    ai: 'AI'
+    ai: 'AI',
+    web: 'Web'
   };
   const DISPLAY_KEYS = new Set([
     'ui.theme', 'ui.sidebar', 'ui.minimap', 'editor.fontFamily', 'editor.fontSize', 'editor.lineNumbers',
@@ -89,6 +90,9 @@
     'ai.learning.chat': ['Learn from chat ratings', 'Needs "Learn from my usage". Uses your thumbs up/down to adapt the length of answers.'],
     'ai.learning.rewrite': ['Learn from grammar and restructure', 'Needs "Learn from my usage". Uses Apply/discard and remembers your restructure wishes.'],
     'ai.learning.summary': ['Learn from summary ratings', 'Needs "Learn from my usage". Lets the summary format "auto" follow your ratings.'],
+    'web.enabled': ['Let Bob search the web', 'Off by default. Searches and fetched pages leave your computer (the search words and the addresses of the pages go to the search service and the sites); private addresses are blocked. You are asked once per session before the first search. Web pages can be wrong; check the sources.'],
+    'web.maxPages': ['Pages Bob reads per search', 'How many result pages are opened and read after a search (1-5). Fewer is faster.'],
+    'web.maxCharsPerPage': ['Characters read per page', 'Longest text taken from one page (1000-20000). The model may read less on small models.'],
     'ai.summaryMaxChars': ['Maximum characters to summarize', 'Larger documents are refused.'],
     'ai.chunkTokens': ['Summary part size (tokens)', 'Smaller parts are faster per step but need more steps.'],
     'ai.summaryCache': ['Cache summaries', 'Summaries are cached on this computer so re-summarizing an unchanged document is instant. The cache stores only the summary text (which can contain facts from your documents), never the documents. Turn this off or use AI > Clear Summary Cache to remove it.']

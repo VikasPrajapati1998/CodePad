@@ -11,6 +11,8 @@ import * as path from 'path';
 import { net, session } from 'electron';
 import type { ClientRequest, IncomingMessage } from 'electron';
 import * as integrity from './integrity';
+import { LEGACY_MODEL_FILES, MODEL_CATALOG, hostAllowed } from './modelCatalog';
+import type { CatalogEntry, ModelKey } from './modelCatalog';
 
 const MiB = 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -25,8 +27,6 @@ const LOCK_STALE_MS = 10 * 60 * 1000;
 const EXTERNAL_POLL_MS = 2000;
 const EXTERNAL_WAIT_MS = 30 * 60 * 1000;
 const DISK_MARGIN = 64 * MiB;
-const MARKER_FILE = 'model.json';
-const LOCK_FILE = 'download.lock';
 const PARTITION = 'codepad-model';
 const TRANSIENT_HTTP = new Set([408, 425, 429]);
 const PROBE_OK = new Set([200, 206, 301, 302, 303, 307, 308]);
@@ -52,17 +52,6 @@ export const errorCode = (error: unknown): string | undefined =>
 
 /** Message of any thrown value. */
 export const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-/** A pinned model source. */
-export interface CatalogEntry {
-  id: string;
-  file: string;
-  size: number;
-  sha256: string;
-  url: string;
-  hosts: readonly string[];
-  label: string;
-}
 
 /** Download status sent to the renderer. */
 export interface ModelStatus {
@@ -123,30 +112,6 @@ interface Control {
   abort(reason: string): void;
 }
 
-/** Pinned model sources, primary first. Size and SHA-256 are the integrity anchor, hosts are only a transport allow-list. */
-export const CATALOG: readonly Readonly<CatalogEntry>[] = Object.freeze(
-  [
-    {
-      id: 'qwen3-0.6b-q4_k_m',
-      file: 'qwen3-0.6b-q4_k_m.gguf',
-      size: 522640096,
-      sha256: '7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa',
-      url: 'https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa',
-      hosts: ['registry.ollama.ai', '*.r2.cloudflarestorage.com'],
-      label: 'Qwen3-0.6B Q4_K_M',
-    },
-    {
-      id: 'qwen3-0.6b-q8_0',
-      file: 'qwen3-0.6b-q8_0.gguf',
-      size: 639446688,
-      sha256: '9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031',
-      url: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf',
-      hosts: ['huggingface.co', '*.hf.co'],
-      label: 'Qwen3-0.6B Q8_0',
-    },
-  ].map((entry): Readonly<CatalogEntry> => Object.freeze({ ...entry, hosts: Object.freeze(entry.hosts) })),
-);
-
 /** Download failure with a machine-readable code (`offline | http | integrity | disk | io | locked | cancelled`). */
 export class ModelError extends Error {
   code: string;
@@ -188,13 +153,6 @@ function throwIfAborted(ctl: Control): void {
   if (ctl.aborted) {
     throw cancelledError('Download stopped.');
   }
-}
-
-function hostAllowed(hostname: string, patterns: readonly string[]): boolean {
-  const host = hostname.toLowerCase();
-  return patterns.some((pattern) =>
-    pattern.startsWith('*.') ? host.endsWith(pattern.slice(1)) && host.length > pattern.length - 1 : host === pattern,
-  );
 }
 
 function headerValue(headers: Record<string, string | string[]>, name: string): string | undefined {
@@ -301,27 +259,32 @@ function processAlive(pid: number): boolean {
 }
 
 /**
- * Creates the model manager for one models directory.
- * @param options `modelsDir` is chosen by main (`userData/models`).
+ * Creates the download manager of one built-in model (its sources, marker and lock only) in a models directory.
+ * @param options `modelsDir` is chosen by main (`userData/models`); `modelKey` selects the catalog model.
  * @returns Manager: status, onStatus, resolve, start, pause, resume, cancel, remove, checkConnection, dispose.
  */
 export function createModelManager({
   modelsDir,
   appVersion,
+  modelKey,
   log = NO_LOG,
 }: {
   modelsDir: string;
   appVersion: string;
+  modelKey: ModelKey;
   log?: ModelLog;
 }): ModelManager {
-  const markerPath = path.join(modelsDir, MARKER_FILE);
-  const lockPath = path.join(modelsDir, LOCK_FILE);
+  const def = MODEL_CATALOG[modelKey];
+  /** Sources of this model only; every file operation below stays inside this list. */
+  const sources: readonly Readonly<CatalogEntry>[] = def.entries;
+  const markerPath = path.join(modelsDir, def.markerFile);
+  const lockPath = path.join(modelsDir, def.lockFile);
   const listeners = new Set<(status: ModelStatus) => void>();
   let status: ModelStatus = {
     state: 'checking',
     modelId: null,
     bytes: 0,
-    total: CATALOG[0].size,
+    total: sources[0].size,
     bytesPerSec: 0,
     etaSec: null,
     external: false,
@@ -335,6 +298,7 @@ export function createModelManager({
   let probing: Promise<ConnectionProbe> | null = null;
   let hashCache: { file: string | null; bytes: number; hash: crypto.Hash | null } = { file: null, bytes: -1, hash: null };
   let disposed = false;
+  let legacyChecked = false;
   /** Catalog ids whose file was hashed (or just downloaded and verified) during this run. */
   const hashedThisRun = new Set<string>();
 
@@ -398,7 +362,7 @@ export function createModelManager({
       mtimeMs: stat.mtimeMs,
     };
     const temp = `${markerPath}.${process.pid}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(integrity.sign(marker, MARKER_FILE)), { mode: 0o600 });
+    await fs.writeFile(temp, JSON.stringify(integrity.sign(marker, def.markerFile)), { mode: 0o600 });
     await fs.rename(temp, markerPath);
   }
 
@@ -406,15 +370,15 @@ export function createModelManager({
     try {
       const marker = JSON.parse(await fs.readFile(markerPath, 'utf8')) as Marker | null;
       // An unsigned (older) or tampered marker counts as missing, which forces a re-hash.
-      return marker && typeof marker === 'object' && integrity.verify(marker, MARKER_FILE) ? marker : null;
+      return marker && typeof marker === 'object' && integrity.verify(marker, def.markerFile) ? marker : null;
     } catch {
       return null;
     }
   }
 
-  /** Deletes model files except `keepId`; `partsOnly` keeps every .gguf and the marker. */
+  /** Deletes the files of this model's sources except `keepId`; `partsOnly` keeps every .gguf and the marker. Never touches another model. */
   async function removeModelFiles({ keepId = null, partsOnly = false }: { keepId?: string | null; partsOnly?: boolean } = {}): Promise<void> {
-    for (const entry of CATALOG) {
+    for (const entry of sources) {
       if (entry.id !== keepId) {
         if (!partsOnly) {
           await unlinkQuiet(filePathOf(entry));
@@ -434,8 +398,8 @@ export function createModelManager({
   async function verifyOnDisk(): Promise<ResolvedModel | null> {
     const marker = await readMarker();
     const entries = marker
-      ? [...CATALOG].sort((a, b) => Number(b.id === marker.id) - Number(a.id === marker.id))
-      : CATALOG;
+      ? [...sources].sort((a, b) => Number(b.id === marker.id) - Number(a.id === marker.id))
+      : sources;
     for (const entry of entries) {
       let stat: fsSync.Stats;
       try {
@@ -469,10 +433,24 @@ export function createModelManager({
     return null;
   }
 
+  /** Once the model is verified, deletes the files of the former built-in Qwen3 (only the names in LEGACY_MODEL_FILES). */
+  async function removeLegacyFiles(): Promise<void> {
+    if (legacyChecked) {
+      return;
+    }
+    legacyChecked = true;
+    for (const name of LEGACY_MODEL_FILES) {
+      await unlinkQuiet(path.join(modelsDir, name));
+    }
+  }
+
   async function refresh(force = false): Promise<ResolvedModel | null> {
     let model: ResolvedModel | null = null;
     try {
       model = await verifyOnDisk();
+      if (model) {
+        await removeLegacyFiles();
+      }
     } catch (error) {
       log.warn(`Could not check the model: ${errorMessage(error)}`);
     }
@@ -480,7 +458,7 @@ export function createModelManager({
       setStatus(
         model
           ? { state: 'ready', modelId: model.id, bytes: model.size, total: model.size, error: null, external: false }
-          : { state: 'missing', modelId: null, bytes: 0, total: CATALOG[0].size, error: null, external: false },
+          : { state: 'missing', modelId: null, bytes: 0, total: sources[0].size, error: null, external: false },
       );
     }
     return model;
@@ -530,7 +508,7 @@ export function createModelManager({
         return true;
       }
       const times = [(await fs.stat(lockPath)).mtimeMs];
-      for (const entry of CATALOG) {
+      for (const entry of sources) {
         try {
           times.push((await fs.stat(partPathOf(entry))).mtimeMs);
         } catch {
@@ -806,7 +784,7 @@ export function createModelManager({
   async function orderedSources(): Promise<CatalogEntry[]> {
     const withPart: CatalogEntry[] = [];
     const without: CatalogEntry[] = [];
-    for (const entry of CATALOG) {
+    for (const entry of sources) {
       const hasPart = await pathExists(partPathOf(entry));
       (hasPart ? withPart : without).push(entry);
     }
@@ -847,7 +825,7 @@ export function createModelManager({
         throw new ModelError('locked', 'Another process is still downloading the model.', { retry: false });
       }
       let bytes = status.bytes;
-      for (const entry of CATALOG) {
+      for (const entry of sources) {
         try {
           bytes = Math.max(bytes, (await fs.stat(partPathOf(entry))).size);
         } catch {
@@ -970,7 +948,7 @@ export function createModelManager({
   async function remove(): Promise<void> {
     await stopRun('cancel');
     await removeModelFiles();
-    setStatus({ state: 'missing', modelId: null, bytes: 0, total: CATALOG[0].size, bytesPerSec: 0, etaSec: null, error: null, external: false });
+    setStatus({ state: 'missing', modelId: null, bytes: 0, total: sources[0].size, bytesPerSec: 0, etaSec: null, error: null, external: false });
   }
 
   function probe(entry: CatalogEntry, timeoutMs: number): Promise<ConnectionProbe> {
@@ -1001,7 +979,7 @@ export function createModelManager({
       request.setHeader('User-Agent', `CodePad/${appVersion}`);
       request.on('redirect', (redirectStatus) => settle({ online: PROBE_OK.has(redirectStatus), source: entry.id }));
       request.on('response', (response) => {
-        const lengthOk = entry.id !== CATALOG[0].id || Number(headerValue(response.headers, 'content-length')) === entry.size;
+        const lengthOk = entry.id !== sources[0].id || Number(headerValue(response.headers, 'content-length')) === entry.size;
         settle(
           PROBE_OK.has(response.statusCode) && lengthOk
             ? { online: true, source: entry.id }
@@ -1022,7 +1000,7 @@ export function createModelManager({
     if (!probing) {
       probing = (async () => {
         let result: ConnectionProbe = { online: false, error: 'unreachable' };
-        for (const entry of CATALOG) {
+        for (const entry of sources) {
           result = await probe(entry, timeoutMs);
           if (result.online) {
             break;

@@ -3,3 +3,6 @@ dist/
 installers/
 package-lock.json
 vendor/
+.build/
+resources/obscura/
+third_party/

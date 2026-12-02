@@ -552,6 +552,10 @@ interface CodePadTabsApi {
   detectEol(content: string): CodePadEol;
   /** Re-renders the tab bar. */
   changed(): void;
+  /** The tab's file was deleted: the tab stays open as a modified, file-less tab (the Explorer rule). */
+  fileGone(tab: CodePadTab): void;
+  /** Closes a tab as the close button does (pinned tabs, unsaved changes and file-less content ask first); false when it stayed open. */
+  closeFromUi(tab: CodePadTab): Promise<boolean>;
   /** Marks a text tab as changed although its model is not (e.g. a new encoding). */
   forceDirty(tab: CodePadTextTab): void;
   decorate(fn: (tab: CodePadTab, item: HTMLElement, label: HTMLElement) => void): void;
@@ -602,6 +606,8 @@ interface CodePadFilesApi {
   move(filePath: string, destDir: string): Promise<CpFileOpResult<{ path: string }>>;
   /** Creates the folder `name` (a bare folder name) in `parentDir` inside the opened folder; never reuses one. */
   mkdir(parentDir: string, name: string): Promise<CpFileOpResult<{ path: string }>>;
+  /** Copies files/folders inside the opened folder into `destDir`; a taken name gets " copy" / " copy 2". One result per source. */
+  copy(paths: string[], destDir: string): Promise<CpFileOpResult<{ items: CpTransferItem[] }>>;
   watch(filePath: string): Promise<{ ok: boolean }>;
   unwatch(filePath: string): Promise<{ ok: true }>;
   readonly recent: {

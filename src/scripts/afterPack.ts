@@ -1,5 +1,6 @@
 import type { AfterPackContext } from 'electron-builder';
 import type { LinuxPackager } from 'app-builder-lib/out/linuxPackager';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -81,7 +82,45 @@ function prepareLauncher(electronPlatformName: string, appOutDir: string, produc
   }
 }
 
-/** electron-builder hook: checks the AI engine and launcher files and disables Electron features CodePad does not need. */
+/**
+ * Checks the bundled Obscura browser (scripts/build-obscura.mts, copied by extraResources to resources/obscura): both
+ * executables and manifest.json must be present, every file must match the manifest's sha256 and the executables
+ * get mode 755 (a checkout on Windows or an archive may have lost the bits). A package without it fails the build.
+ */
+function prepareObscura(electronPlatformName: string, appOutDir: string, productName: string): void {
+  const resources =
+    electronPlatformName === 'darwin'
+      ? path.join(appOutDir, `${productName}.app`, 'Contents', 'Resources')
+      : path.join(appOutDir, 'resources');
+  const dir = path.join(resources, 'obscura');
+  const manifestFile = path.join(dir, 'manifest.json');
+  if (!fs.existsSync(manifestFile)) {
+    throw new Error(`The Obscura browser is missing from the package: ${manifestFile} does not exist (run npm run build:obscura).`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { files?: Record<string, string> };
+  const files = manifest.files ?? {};
+  const suffix = electronPlatformName === 'win32' ? '.exe' : '';
+  for (const name of [`obscura${suffix}`, `obscura-worker${suffix}`]) {
+    if (!files[name]) {
+      throw new Error(`The Obscura manifest does not list ${name}.`);
+    }
+  }
+  for (const [name, expected] of Object.entries(files)) {
+    const file = path.join(dir, name);
+    if (!fs.existsSync(file)) {
+      throw new Error(`The Obscura browser is incomplete: ${file} does not exist.`);
+    }
+    const actual = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    if (actual !== expected) {
+      throw new Error(`The packaged ${name} does not match the sha256 in the Obscura manifest.`);
+    }
+    if (electronPlatformName !== 'win32') {
+      fs.chmodSync(file, 0o755);
+    }
+  }
+}
+
+/** electron-builder hook: checks the AI engine, launcher and Obscura files and disables Electron features CodePad does not need. */
 export default async function afterPack(context: AfterPackContext): Promise<void> {
   // @electron/fuses is an ES module, so the CommonJS build loads it with a dynamic import.
   const { flipFuses, FuseVersion, FuseV1Options } = await import('@electron/fuses');
@@ -93,6 +132,7 @@ export default async function afterPack(context: AfterPackContext): Promise<void
     `${electronPlatformName}-${ARCH_NAMES[arch] || arch}`,
   );
   prepareLauncher(electronPlatformName, appOutDir, productName);
+  prepareObscura(electronPlatformName, appOutDir, productName);
 
   let executable: string;
   if (electronPlatformName === 'darwin') {

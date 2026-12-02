@@ -2,7 +2,7 @@
  * Types of the AI chat intent parser (shared/chatIntent.ts, window.CodePadChatIntent). Nothing here is a module.
  */
 
-/** The action is the id of the chat tool that runs it; 'answer' is the plain chat answer. */
+/** The action is the id of the chat tool that runs it; 'answer' is the plain chat answer. 'web-answer' is never returned by the parser: the chat selects it when CodePadWebIntent finds that the web is needed. */
 type CodePadChatAction =
   | 'edit-file'
   | 'create-file'
@@ -33,6 +33,7 @@ type CodePadChatAction =
   | 'create-folder'
   | 'multi-step'
   | 'follow-up'
+  | 'web-answer'
   | 'answer';
 
 /** Where insert-at puts new content: around a block, at the end of its own text, or at the start / end of the document. */
@@ -82,10 +83,14 @@ interface CodePadChatIntent {
   steps: string[];
   /** The request works on the pending answer card when there is one (follow-up, or a revision such as "add an example"). */
   followUp: CodePadChatFollowUp | null;
+  /** The request names the whole file as its range ("delete all the content of this file", a change verb with @file / @name): in Edit Mode the whole text is changed without a selection. */
+  wholeFile: boolean;
 }
 
 interface CodePadChatIntentApi {
   parseIntent(input: string, openNames?: readonly string[]): CodePadChatIntent;
+  /** True when a content-change request names the whole file (whole-file words or an '@' file reference with a change verb). */
+  wholeFileRequest(input: string): boolean;
 }
 
 declare var CodePadChatIntent: CodePadChatIntentApi;

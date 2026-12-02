@@ -32,7 +32,7 @@ const commands: CommandEntry[] = [
   { id: 'tabs.closeUnchanged', title: 'Close All Unchanged', menu: 'File/Close', order: 40, when: 'any' },
   { id: 'tabs.closeAllButPinned', title: 'Close All But Pinned', menu: 'File/Close', order: 50, when: 'any' },
   { id: 'tabs.closeAll', title: 'Close All', menu: 'File/Close', order: 60, accelerator: 'CmdOrCtrl+Shift+W', when: 'any' },
-  { id: 'tabs.restoreClosed', title: 'Reopen Closed Tab', menu: 'File', order: 55, accelerator: 'CmdOrCtrl+Shift+T', when: 'any' },
+  { id: 'tabs.restoreClosed', title: 'Reopen Closed Tab', menu: 'File/Close', order: 65, separatorBefore: true, accelerator: 'CmdOrCtrl+Shift+T', when: 'any' },
 
   { id: 'tabs.pin', title: 'Pin / Unpin Tab', menu: 'View/Tab', order: 10, when: 'any' },
   { id: 'tab.toggleEditMode', title: 'Edit Mode (This Tab)', menu: 'View/Tab', order: 15, accelerator: 'CmdOrCtrl+Alt+E', when: 'any' },

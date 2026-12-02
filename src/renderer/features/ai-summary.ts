@@ -218,7 +218,7 @@
     }
     const answer = await notice(
       ctx,
-      'Summaries need the local AI model, which is not installed yet (523 MB, downloaded once).',
+      'Summaries need the local AI model, which is not installed yet (812 MB, downloaded once).',
       ['Download AI model', 'Cancel'],
     );
     if (answer === 0) {

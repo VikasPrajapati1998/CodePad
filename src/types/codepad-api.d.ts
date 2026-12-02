@@ -421,6 +421,8 @@ interface CpAiChatRequest {
   /** The last messages, oldest first, at most 8. */
   history?: CpAiChatTurn[];
   output: 'answer' | 'file' | 'write';
+  /** Web sources built with `CodePadWebContext.build` (at most 24000 characters); adds the untrusted-data rule to the prompt. */
+  webContext?: string;
 }
 
 /** What the renderer reports for personal learning; main ignores everything while `ai.learning` is off. */
@@ -595,6 +597,131 @@ interface CpSpellCheckResult {
   misspelled: CpSpellMisspelling[];
 }
 
+// ---------- Web tool (Bob's web search, main-side Obscura runs) ----------
+
+/** Fixed error codes of the web tool; nothing else (no stderr, no server text) crosses IPC. */
+type CpWebCode =
+  | 'disabled' | 'notConsented' | 'binaryMissing' | 'binaryTampered' | 'badUrl' | 'blockedHost' | 'badQuery'
+  | 'timeout' | 'tooLarge' | 'failed' | 'rateLimited' | 'cancelled' | 'noResults'
+  /** DuckDuckGo answered with its bot challenge (suggest configuring a SearXNG server). */
+  | 'blocked';
+
+/** One web source. `text` is sanitised plain text (never HTML), capped by the budget; `snippet` comes from the search page. */
+interface CpWebSource {
+  title: string;
+  /** Validated http(s) URL (credentials and fragment removed). */
+  url: string;
+  host: string;
+  /** Where it came from: a SearXNG result, a Wikipedia article extract, a DuckDuckGo result, or a page opened by `web:fetch`. */
+  origin: 'searxng' | 'wikipedia' | 'duckduckgo' | 'page';
+  snippet?: string;
+  text?: string;
+  /**
+   * False when this page could not be read (`error` says why); the snippet may still be there. True with `error`
+   * set means degraded: a JavaScript page that kept only its plain text because the browser was unavailable
+   * (`binaryMissing`/`binaryTampered`) or its run failed.
+   */
+  ok: boolean;
+  error?: CpWebCode;
+  /** How the text was obtained: plain download + text extraction in main, or the headless browser. */
+  via?: 'plain' | 'obscura';
+}
+
+/** Result of `web:search` and `web:fetch`. `ok: false` comes with `note` and usually no sources. */
+interface CpWebResult {
+  ok: boolean;
+  /** The cleaned query ('' for `web:fetch`). */
+  query: string;
+  sources: CpWebSource[];
+  note?: CpWebCode;
+  /** Non-fatal problems of a search (e.g. `blocked`: DuckDuckGo challenged the request; `failed`: SearXNG did not answer). */
+  issues?: CpWebCode[];
+}
+
+interface CpWebSearchOptions {
+  /** Pages to open and read after the search, 0-5 (0 = snippets and Wikipedia extracts only); never more than `web.maxPages`. */
+  maxPages?: number;
+  /** Total characters of page text over all sources, 500-30000 (fit it to `ai:chat:limits`); default min(maxPages x web.maxCharsPerPage, 18000). */
+  charBudget?: number;
+  /** Caller-chosen id (positive safe integer, unique among this window's running jobs) for `web:cancel`. */
+  jobId?: number;
+}
+
+interface CpWebFetchOptions {
+  /** Characters of page text, 500-30000; default `web.maxCharsPerPage`. */
+  charBudget?: number;
+  jobId?: number;
+}
+
+/** `{ result: n }` opens source `n` (0-based) of this window's last `web:search`; a string is a URL the user typed. */
+type CpWebFetchTarget = string | { result: number };
+
+/** One message or card of a saved Bob conversation (texts and names only; web-source cards are never stored). */
+interface CpChatEntry {
+  role: 'user' | 'assistant';
+  /** Milliseconds since 1970. */
+  at: number;
+  title?: string;
+  text: string;
+  turn?: { tool: string; target?: string; mode?: 'Read Mode' | 'Edit Mode'; refs?: string[] };
+  buttons?: string[];
+  clicked: string[];
+  rating?: 'helpful' | 'not helpful';
+}
+
+/** One question or answer the model sees as the conversation so far. */
+interface CpChatMemory {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+/** What the renderer sends to save a conversation; `id` is missing for a new one (main creates it). */
+interface CpChatSessionInput {
+  id?: string;
+  title: string;
+  createdAt?: number;
+  log: CpChatEntry[];
+  history: CpChatMemory[];
+}
+
+/** A saved conversation, kept per user in `userData/chats/<id>.json` (signed). */
+interface CpChatSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  log: CpChatEntry[];
+  history: CpChatMemory[];
+}
+
+/** One row of the conversation list. */
+interface CpChatSummary {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: number;
+}
+
+/** Result of `chats:save`: `limit` = too many saved conversations, `invalid` = refused content, `io` = disk error. */
+type CpChatSaveResult = { ok: true; id: string; updatedAt: number } | { ok: false; code: 'invalid' | 'limit' | 'io' };
+
+interface CpWebStatus {
+  /** The `web.enabled` setting. */
+  enabled: boolean;
+  /** The Obscura binary is present and matched its manifest (checked once per app session). JavaScript-heavy pages need it. */
+  available: boolean;
+  /** Search works without Obscura (plain HTTPS to the search endpoints); always true. */
+  searchAvailable: boolean;
+  /** A SearXNG server is configured (`web.searxngUrl`) and valid. */
+  searxng: boolean;
+  /** Why it is not available. */
+  code?: 'binaryMissing' | 'binaryTampered';
+  /** Vendored Obscura commit from the manifest (when available). */
+  commit?: string;
+  /** Whether this window already allowed web access in this session. */
+  consented: boolean;
+}
+
 // ---------- Large files (main-side sessions behind opaque handles) ----------
 // CpLargeAnchor, CpLargeSeek and CpLargeReadOnlyReason are declared in large-core.d.ts.
 
@@ -704,6 +831,20 @@ interface CpIpcChannels {
   'grammar:check': CpChannel<[text: string], CpGrammarResult>;
   'spell:check': CpChannel<[words: string[]], CpSpellCheckResult>;
   'spell:addWord': CpChannel<[word: string], { ok: boolean }>;
+  /** Wikipedia + DuckDuckGo search, then reads the top pages; main asks the native consent once per window and session. */
+  'web:search': CpChannel<[query: string, options?: CpWebSearchOptions], CpWebResult>;
+  /** Reads one page (a typed URL, validated in main, or a result of the last search) as text. */
+  'web:fetch': CpChannel<[target: CpWebFetchTarget, options?: CpWebFetchOptions], CpWebResult>;
+  /** Cancels one job of this window (true when it was running). */
+  'web:cancel': CpChannel<[jobId: number], boolean>;
+  'web:status': CpChannel<[], CpWebStatus>;
+  /** Saved Bob conversations of this user, newest first. */
+  'chats:list': CpChannel<[], CpChatSummary[]>;
+  /** One saved conversation; null when it is missing or fails its signature. */
+  'chats:load': CpChannel<[id: string], CpChatSession | null>;
+  /** Creates or updates a conversation. */
+  'chats:save': CpChannel<[session: CpChatSessionInput], CpChatSaveResult>;
+  'chats:delete': CpChannel<[id: string], boolean>;
 
   'ai:getStatus': CpChannel<[], CpAiStatus>;
   'ai:model:download': CpChannel<[], CpAiResult>;
@@ -869,6 +1010,18 @@ interface CodePadApi {
   newFolderDialog: CpInvoke<'dialog:newFolder'>;
   spell: { check: CpInvoke<'spell:check'>; addWord: CpInvoke<'spell:addWord'> };
   grammar: { check: CpInvoke<'grammar:check'> };
+  web: {
+    search: CpInvoke<'web:search'>;
+    fetch: CpInvoke<'web:fetch'>;
+    cancel: CpInvoke<'web:cancel'>;
+    status: CpInvoke<'web:status'>;
+  };
+  chats: {
+    list: CpInvoke<'chats:list'>;
+    load: CpInvoke<'chats:load'>;
+    save: CpInvoke<'chats:save'>;
+    remove: CpInvoke<'chats:delete'>;
+  };
   settings: {
     get: CpInvoke<'settings:get'>;
     patch: CpInvoke<'settings:set'>;
@@ -962,9 +1115,12 @@ interface CodePadApi {
   onRequestClose: (callback: () => void) => void;
 }
 
+/** Progress of the model-install window: the status of the model download. */
+type CpInstallProgress = Omit<CpAiModelStatus, 'modelId'>;
+
 /** `window.codepadInstall`, exposed by src/preloadInstall.ts to the model-install window only. */
 interface CodePadInstallApi {
-  onProgress: CpSubscribe<Omit<CpAiModelStatus, 'modelId'>>;
+  onProgress: CpSubscribe<CpInstallProgress>;
   cancel: () => void;
 }
 

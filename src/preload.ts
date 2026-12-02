@@ -84,6 +84,13 @@ const api: CodePadApi = {
   newFolderDialog: invoke('dialog:newFolder'),
   spell: { check: invoke('spell:check'), addWord: invoke('spell:addWord') },
   grammar: { check: invoke('grammar:check') },
+  web: {
+    search: invoke('web:search'),
+    fetch: invoke('web:fetch'),
+    cancel: invoke('web:cancel'),
+    status: invoke('web:status'),
+  },
+  chats: { list: invoke('chats:list'), load: invoke('chats:load'), save: invoke('chats:save'), remove: invoke('chats:delete') },
   settings: { get: invoke('settings:get'), patch: invoke('settings:set'), onChanged: subscribe('settings:changed') },
   commands: { table: invoke('commands:table') },
   recent: {

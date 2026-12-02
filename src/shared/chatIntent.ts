@@ -180,8 +180,27 @@
     language: null,
     steps: [],
     followUp: null,
+    wholeFile: false,
     ...extra,
   });
+
+  /** Verbs of a content change that may name the whole file as its range. */
+  const WHOLE_FILE_VERB = /\b(?:delete|remove|clear|erase|wipe|empty|replace|rewrite|re-write|rephrase|translate|format|reformat|proofread|edit|change|convert)\b/i;
+  /** Words that name the whole text of the file (not a part of it). */
+  const WHOLE_FILE_WORDS =
+    /\b(?:all (?:of )?(?:the |its |this |my )?(?:contents?|text|lines)|(?:the )?(?:entire|whole|full) (?:file|document|doc|text|contents?)|this (?:file|document|doc)|everything in (?:the|this) (?:file|document|doc)|all of (?:this|the) (?:file|document|doc))\b/i;
+  /** An '@' reference to a file (not '@' alone or '@selection'): @file, @this, @name, @"name". */
+  const FILE_REFERENCE = /(?:^|[\s(])@(?!selection\b)(?:"[^"]+"|[^\s"@]+)/i;
+
+  /**
+   * True when a content-change request names the whole file as its range: a change verb together with whole-file words
+   * ("delete all the content of this file", "translate the entire document") or a file reference (@file, @this,
+   * @Trip.txt). Then the whole text is the range in Edit Mode even without a selection.
+   */
+  function wholeFileRequest(input: string): boolean {
+    const text = clean(input);
+    return WHOLE_FILE_VERB.test(text) && (WHOLE_FILE_WORDS.test(text) || FILE_REFERENCE.test(text));
+  }
 
   /** The steps of "A and then B" / "A; then B" / "1. A 2. B" (a preamble ending in ':' is dropped); one entry when there are none. */
   function splitSteps(text: string): string[] {
@@ -314,7 +333,7 @@
    *   extract (null when none was given), the instruction for the AI and whether the active file's text is needed.
    */
   function parseIntent(input: string, openNames: readonly string[] = []): CodePadChatIntent {
-    return parseOne(input, openNames, true);
+    return { ...parseOne(input, openNames, true), wholeFile: wholeFileRequest(input) };
   }
 
   function parseOne(input: string, openNames: readonly string[], allowSteps: boolean): CodePadChatIntent {
@@ -559,5 +578,5 @@
     return result('answer', text, target, { useCurrent: target !== null || REFERS_TO_CURRENT.test(lower) });
   }
 
-  return { parseIntent };
+  return { parseIntent, wholeFileRequest };
 });

@@ -3,7 +3,7 @@
  * plus the error type both sides use. Types and one shared constant only: nothing here has side effects.
  */
 
-import type { ChatOutput, ChatTurn, GenOptions, RawSpec } from './aiPrompts';
+import type { ChatOutput, ChatTurn, GenOptions, ModelFamily, RawSpec } from './aiPrompts';
 import type { ChatLimits } from './chat';
 import type { RewriteMode, RewriteStats } from './rewriter';
 import type { SummaryPhase, SummaryStats } from './summarizer';
@@ -21,6 +21,10 @@ export interface EngineInfo {
   gpu: 'metal' | null;
   threads: number | null;
   modelId: string | null;
+  /** The model's `general.architecture` (null when unknown). */
+  arch: string | null;
+  /** The model is a hybrid recurrent one: its context cannot be reused or shifted, so every call starts empty. */
+  hybrid: boolean;
   /** Milliseconds spent in each load step. */
   timings?: Record<string, number>;
 }
@@ -47,7 +51,8 @@ export interface EngineProgress {
 
 /** Main to worker. */
 export type WorkerRequest =
-  | { type: 'init'; modelPath: string; modelId: string; size: number; threads: number }
+  | { type: 'init'; modelPath: string; modelId: string; size: number; threads: number; family: ModelFamily }
+  | { type: 'selfTest'; id: number }
   | { type: 'suggest'; id: number; prompt: RawSpec; gen: GenOptions }
   | {
       type: 'summarize';
@@ -78,6 +83,7 @@ export type WorkerRequest =
       fileText?: string;
       history: ChatTurn[];
       output: ChatOutput;
+      webContext?: string;
       limits: ChatLimits;
     }
   | { type: 'cancel'; id: number }
@@ -97,6 +103,14 @@ export interface SummaryResultMessage {
   id: number;
   markdown: string;
   stats: SummaryStats;
+}
+
+/** Worker to main: result of the one-answer diagnostic of the loaded model (`message` names the reason when `ok` is false). */
+export interface SelfTestResultMessage {
+  type: 'selfTestResult';
+  id: number;
+  ok: boolean;
+  message: string;
 }
 
 /** Worker to main: result of a rewrite. */
@@ -133,6 +147,7 @@ export type WorkerMessage =
   | SummaryResultMessage
   | RewriteResultMessage
   | ChatResultMessage
+  | SelfTestResultMessage
   | PartialMessage
   | { type: 'progress'; id: number; phase: SummaryPhase | 'rewrite' | 'chat'; current: number; total: number; markdown: string | null }
   | { type: 'error'; id: number; code: string; message: string };

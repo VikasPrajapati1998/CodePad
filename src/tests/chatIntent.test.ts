@@ -203,3 +203,23 @@ test('moving a paragraph or a section is a move-block with both places', () => {
   assert.equal(end.position, 'end');
   assert.equal(parse('move notes.txt to archive').action, 'move-file');
 });
+
+test('an explicit whole-file request names the whole file as the range', () => {
+  assert.equal(parse('delete all the content of this file @file').wholeFile, true);
+  assert.equal(parse('remove all the contents of this file.').wholeFile, true);
+  assert.equal(parse('translate the entire document to French').wholeFile, true);
+  assert.equal(parse('clear everything in the file').wholeFile, true);
+  assert.equal(parse('rewrite @Trip.txt in a formal tone').wholeFile, true);
+  assert.equal(parse('format @"my notes.md" as a list').wholeFile, true);
+  assert.equal(chatIntent.wholeFileRequest('replace "a" with "b" in the whole file'), true);
+});
+
+test('requests that do not name the whole file keep the selection rule', () => {
+  assert.equal(parse('delete the word all').wholeFile, false);
+  assert.equal(parse('remove the last line').wholeFile, false);
+  assert.equal(parse('rewrite the selected text formally').wholeFile, false);
+  assert.equal(parse('rewrite @selection formally').wholeFile, false);
+  assert.equal(parse('what is in this file?').wholeFile, false);
+  assert.equal(parse('summarize all the content of this file').wholeFile, false);
+  assert.equal(parse('send it to me@example.com and delete the draft').wholeFile, false);
+});

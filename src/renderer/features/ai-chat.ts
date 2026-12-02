@@ -1,4 +1,4 @@
-// AI chat assistant: a draggable round icon at the bottom-right opens a draggable, resizable chat pop-up. The user types
+// Bob, the AI chat assistant: a draggable round icon at the bottom-right opens a draggable, resizable chat pop-up. The user types
 // what to do with files in plain words; a deterministic parser (shared/chatIntent.ts) picks the action and the matching
 // tool (features/ai-chat-tools.ts) does the work. This file is the window only: icon, pop-up (minimize, maximize, new
 // chat, model selector, quick actions), transcript with the streamed draft, input and the AI job plumbing (ctx.ai.chat). Every change is a proposal card created by a tool. All dynamic text is set with
@@ -28,6 +28,56 @@
   let starting: { events: ChatEvent[]; cancelled: boolean } | null = null;
   let folder: string | null = null;
   let history: { role: 'user' | 'assistant'; content: string }[] = [];
+
+  /** What the chat knew about the request a message belongs to (kept for the Word export). */
+  interface ChatTurn {
+    /** The parsed action (edit-file, answer, create-file...). */
+    tool: string;
+    /** File name the request was about, when there was one. */
+    target?: string;
+    /** Mode of that file when the request was made. */
+    mode?: 'Read Mode' | 'Edit Mode';
+    /** Names of the '@' references of the message (file names only, never paths outside the folder). */
+    refs?: string[];
+  }
+
+  /** One message or card of the conversation, in the order shown. Names and texts only, never paths or file contents beyond the chat. */
+  interface ChatLogEntry {
+    role: 'user' | 'assistant';
+    at: Date;
+    /** Card title, when the entry is a card. */
+    title?: string;
+    text: string;
+    turn?: ChatTurn;
+    /** Buttons a card offered and the ones that were clicked. */
+    buttons?: string[];
+    clicked: string[];
+    rating?: 'helpful' | 'not helpful';
+  }
+
+  /** The conversation for the Word export and the saved copy; cleared by New chat. */
+  let chatLog: ChatLogEntry[] = [];
+
+  /** The saved copy of the current conversation: `id` is null until the first save (main creates it). */
+  interface SessionRef {
+    id: string | null;
+    title: string;
+    created: number | null;
+  }
+  let session: SessionRef = { id: null, title: '', created: null };
+  let saveTimer: number | null = null;
+  /** Saves run one after the other so the first one's id reaches the next. */
+  let saveQueue: Promise<void> = Promise.resolve();
+  let limitNoted = false;
+  let historyPanel: HTMLElement | null = null;
+  let historyButton: HTMLButtonElement | null = null;
+  let currentTurn: ChatTurn | undefined;
+  let lastUserEntry: ChatLogEntry | null = null;
+  /** The newest user message in the transcript (its '@' reference chips go under it). */
+  let lastUserNode: HTMLElement | null = null;
+  /** The '/' and '@' popup of the input. */
+  let suggest: CodePadChatAutocomplete | null = null;
+  const cardEntries = new WeakMap<HTMLElement, ChatLogEntry>();
 
   let fab: HTMLButtonElement | null = null;
   let popup: HTMLElement | null = null;
@@ -88,9 +138,27 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  function addMessage(role: 'user' | 'bot', text: string): HTMLElement {
+  /** Adds an entry to the export log. */
+  function record(role: ChatLogEntry['role'], text: string, extra: Partial<ChatLogEntry> = {}): ChatLogEntry {
+    const entry: ChatLogEntry = { role, at: new Date(), text, turn: currentTurn, clicked: [], ...extra };
+    chatLog.push(entry);
+    scheduleSave();
+    return entry;
+  }
+
+  /** Adds a transcript message; `logged` false keeps it (the welcome text) out of the Word export. */
+  function addMessage(role: 'user' | 'bot', text: string, logged = true): HTMLElement {
     const node = el('div', `cp-chat-msg ${role}`, text);
     need(transcript).appendChild(node);
+    if (logged) {
+      const entry = record(role === 'user' ? 'user' : 'assistant', text);
+      if (role === 'user') {
+        lastUserEntry = entry;
+      }
+    }
+    if (role === 'user') {
+      lastUserNode = node;
+    }
     scrollDown();
     return node;
   }
@@ -138,10 +206,14 @@
     body.forEach((node) => card.appendChild(node));
     const row = el('div', 'cp-chat-card-actions');
     const buttons: HTMLButtonElement[] = [];
+    const entry = record('assistant', body.map((node) => node.textContent ?? '').join('\n'), { title, buttons: actions.map((action) => action.label) });
+    cardEntries.set(card, entry);
     actions.forEach((action) => {
       const button = el('button', action.primary ? 'cp-button primary' : 'cp-button', action.label);
       button.type = 'button';
       button.addEventListener('click', () => {
+        entry.clicked.push(action.label);
+        scheduleSave();
         if (!reusable) {
           buttons.forEach((entry) => {
             entry.disabled = true;
@@ -186,6 +258,11 @@
         });
         button.classList.add('chosen');
         button.setAttribute('aria-pressed', 'true');
+        const entry = cardEntries.get(card);
+        if (entry) {
+          entry.rating = choice.rating === 'up' ? 'helpful' : 'not helpful';
+          scheduleSave();
+        }
         ctx.ai.learn.record({ kind: 'chat', rating: choice.rating, answerChars: answer.length }).catch(() => {});
       });
       buttons.push(button);
@@ -239,11 +316,12 @@
   /** Tells that a tab is in Read Mode and offers one click to switch it to Edit Mode (the tab's own command does the switch). */
   function readModeNotice(tab: CodePadTextTab): void {
     const ctx = app();
+    const empty = lfText(tab).trim() === '';
     const note = el(
       'div',
       'cp-chat-note',
       `${tab.name} is in Read Mode, so I cannot change its content. Summaries, analysis, answers and file operations (rename, move, save...) still work. ` +
-        'To change text: switch to Edit Mode, select the text and ask again.',
+        (empty ? 'To write into it: switch to Edit Mode and ask again (an empty file needs no selection).' : 'To change text: switch to Edit Mode, select the text and ask again.'),
     );
     addCard('Read Mode', [note], [
       {
@@ -255,12 +333,12 @@
             return;
           }
           if (!tab.persist.readOnly) {
-            bot(`${tab.name} is already in Edit Mode. Select the text to change and ask again.`);
+            bot(empty ? `${tab.name} is already in Edit Mode. Ask again to write into it.` : `${tab.name} is already in Edit Mode. Select the text to change and ask again.`);
             return;
           }
           ctx.tabs.activate(tab);
           await ctx.commands.execute('tab.toggleEditMode');
-          bot(`${tab.name} is in Edit Mode now. Select the text to change and ask again.`);
+          bot(empty ? `${tab.name} is in Edit Mode now. Ask again to write into it.` : `${tab.name} is in Edit Mode now. Select the text to change and ask again.`);
         },
       },
     ]);
@@ -351,7 +429,7 @@
     if (model.state === 'offline') {
       return 'The AI model could not be downloaded because there is no internet connection. Use AI > Download AI Model when you are online.';
     }
-    return 'The local AI model is not installed yet. Use AI > Download AI Model (523 MB, downloaded once), or choose another model in AI > Manage Models.';
+    return 'The local AI model is not installed yet. Use AI > Download AI Model (812 MB, downloaded once), or choose another model in AI > Manage Models.';
   }
 
   /** Fills the model selector with the enabled models (the active one selected); hidden when the list cannot be read. */
@@ -406,7 +484,9 @@
 
   async function cancelJob(): Promise<void> {
     try {
-      if (job) {
+      if (window.CodePadChatWeb.busy()) {
+        window.CodePadChatWeb.stop();
+      } else if (job) {
         await app().ai.cancelChat(job.jobId);
       } else if (starting) {
         starting.cancelled = true;
@@ -490,6 +570,7 @@
         instruction: options.instruction.slice(0, MAX_INSTRUCTION_CHARS),
         ...(tab ? { fileName: tab.name.slice(0, 120), fileText } : options.text !== undefined ? { fileName: 'text', fileText } : {}),
         ...(options.withHistory && history.length > 0 ? { history: history.slice(-MAX_HISTORY) } : {}),
+        ...(options.webContext ? { webContext: options.webContext } : {}),
         output,
       });
       if (startedIn !== conversation) {
@@ -533,8 +614,262 @@
     }
   }
 
-  /** New chat: stops a running request, forgets the conversation and shows the welcome message again. */
+  // ---- saved conversations (user level; main validates, signs and stores them) --------------------------
+
+  const SAVE_DELAY_MS = 1000;
+  const MAX_TITLE_CHARS = 80;
+  const MAX_LIST_TITLE_CHARS = 60;
+
+  /** A transcript line that is not part of the conversation (not sent to the model, not saved, not exported). */
+  const note = (text: string): void => {
+    addMessage('bot', text, false);
+  };
+
+  function defaultTitle(): string {
+    const first = chatLog.find((entry) => entry.role === 'user' && entry.text.trim() !== '');
+    return first ? first.text.replace(/\s+/g, ' ').trim().slice(0, MAX_LIST_TITLE_CHARS) : 'New chat';
+  }
+
+  /** The conversation as main stores it (the id is added when the save runs). */
+  function snapshot(ref: SessionRef): CpChatSessionInput {
+    return {
+      title: ref.title,
+      ...(ref.created !== null ? { createdAt: ref.created } : {}),
+      log: chatLog.map((entry): CpChatEntry => ({
+        role: entry.role,
+        at: entry.at.getTime(),
+        text: entry.text,
+        clicked: [...entry.clicked],
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.turn ? { turn: entry.turn } : {}),
+        ...(entry.buttons ? { buttons: [...entry.buttons] } : {}),
+        ...(entry.rating ? { rating: entry.rating } : {}),
+      })),
+      history: history.map((turn) => ({ role: turn.role, content: turn.content })),
+    };
+  }
+
+  /** Saves the conversation now (the content as it is at this moment); the returned promise ends when the file is written. */
+  function saveNow(): Promise<void> {
+    if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (chatLog.length === 0) {
+      return saveQueue;
+    }
+    const ref = session;
+    const data = snapshot(ref);
+    saveQueue = saveQueue.then(async () => {
+      try {
+        const result = await window.codepad.chats.save({ ...data, ...(ref.id !== null ? { id: ref.id } : {}) });
+        if (result.ok) {
+          ref.id = result.id;
+          ref.created = ref.created ?? result.updatedAt;
+        } else if (result.code === 'limit' && !limitNoted && ref === session) {
+          limitNoted = true;
+          note('This chat is not saved: there are too many saved chats. Delete some from the list (the lines button) and it will be saved again.');
+        }
+      } catch {
+        // the conversation keeps working without a saved copy
+      }
+    });
+    return saveQueue;
+  }
+
+  /** Saves shortly after the conversation changed. */
+  function scheduleSave(): void {
+    if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+    }
+    saveTimer = window.setTimeout(() => {
+      saveTimer = null;
+      saveNow().catch(() => undefined);
+    }, SAVE_DELAY_MS);
+  }
+
+  /** One saved message or card shown again (cards come back as plain messages: their buttons belonged to that moment). */
+  function renderSaved(saved: CpChatEntry): void {
+    const entry: ChatLogEntry = {
+      role: saved.role,
+      at: new Date(saved.at),
+      text: saved.text,
+      clicked: [...saved.clicked],
+      ...(saved.title !== undefined ? { title: saved.title } : {}),
+      ...(saved.turn ? { turn: saved.turn } : {}),
+      ...(saved.buttons ? { buttons: saved.buttons } : {}),
+      ...(saved.rating ? { rating: saved.rating } : {}),
+    };
+    chatLog.push(entry);
+    const node = el('div', `cp-chat-msg ${saved.role === 'user' ? 'user' : 'bot'}`);
+    if (saved.title !== undefined) {
+      node.appendChild(el('div', 'cp-chat-saved-title', saved.title));
+    }
+    node.appendChild(el('div', 'cp-chat-saved-text', saved.text));
+    need(transcript).appendChild(node);
+    if (saved.role === 'user') {
+      lastUserEntry = entry;
+    }
+  }
+
+  /** Opens a saved conversation: the current one is saved first, then the transcript and the model's memory are replaced. */
+  async function openSaved(id: string): Promise<void> {
+    closeHistory();
+    if (session.id === id) {
+      return;
+    }
+    let saved: CpChatSession | null = null;
+    try {
+      saved = await window.codepad.chats.load(id);
+    } catch {
+      saved = null;
+    }
+    if (!saved) {
+      note('That chat could not be opened. It was deleted or changed outside CodePad.');
+      return;
+    }
+    resetConversation(true);
+    session = { id: saved.id, title: saved.title, created: saved.createdAt };
+    history = saved.history.slice(-MAX_HISTORY);
+    saved.log.forEach(renderSaved);
+    note(`Opened "${saved.title}". You can continue this conversation.`);
+    scrollDown();
+    need(input).focus();
+  }
+
+  /** Deletes the current conversation (after a Yes/No) and starts a new one. */
+  async function deleteCurrent(): Promise<void> {
+    if (chatLog.length === 0 && session.id === null) {
+      note('There is no conversation to delete yet.');
+      return;
+    }
+    const choice = await app().ui.confirm({
+      title: 'Delete chat',
+      message: 'Delete this conversation? It is removed from this computer and cannot be brought back.',
+      buttons: ['Delete', 'Cancel'],
+    });
+    if (choice !== 0) {
+      return;
+    }
+    const gone = session;
+    resetConversation(false);
+    welcome();
+    await saveQueue;
+    if (gone.id !== null) {
+      await window.codepad.chats.remove(gone.id).catch(() => false);
+    }
+    need(input).focus();
+  }
+
+  /** Asks for a name and saves the conversation under it. */
+  async function saveWithName(): Promise<void> {
+    if (chatLog.length === 0) {
+      note('There is nothing to save yet. Chats are also saved automatically as you talk.');
+      return;
+    }
+    const name = await app().ui.prompt({ title: 'Save chat', label: 'Name of this chat', value: session.title !== '' ? session.title : defaultTitle() });
+    const title = name === null ? '' : name.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_CHARS);
+    if (title === '') {
+      return;
+    }
+    session.title = title;
+    await saveNow();
+    note(`Saved as "${title}".`);
+  }
+
+  function closeHistory(): void {
+    if (historyPanel) {
+      historyPanel.remove();
+      historyPanel = null;
+    }
+    historyButton?.setAttribute('aria-expanded', 'false');
+  }
+
+  /** Shows or hides the list of saved conversations under the header. */
+  async function toggleHistory(): Promise<void> {
+    if (historyPanel) {
+      closeHistory();
+      return;
+    }
+    await saveNow();
+    let rows: CpChatSummary[] = [];
+    try {
+      rows = await window.codepad.chats.list();
+    } catch {
+      rows = [];
+    }
+    if (historyPanel) {
+      return;
+    }
+    const panel = el('div', 'cp-chat-history');
+    panel.setAttribute('role', 'list');
+    panel.setAttribute('aria-label', 'Saved chats');
+    if (rows.length === 0) {
+      panel.appendChild(el('div', 'cp-chat-history-empty', 'No saved chats yet. Chats are saved as you talk.'));
+    }
+    rows.forEach((row) => {
+      const line = el('div', `cp-chat-history-row${row.id === session.id ? ' current' : ''}`);
+      line.setAttribute('role', 'listitem');
+      const open = el('button', 'cp-chat-history-open');
+      open.type = 'button';
+      open.title = `Open "${row.title}"`;
+      open.append(el('span', 'cp-chat-history-name', row.title), el('span', 'cp-chat-history-date', `${new Date(row.updatedAt).toLocaleString()} - ${row.messages} messages`));
+      open.addEventListener('click', () => {
+        openSaved(row.id).catch(() => undefined);
+      });
+      const remove = el('button', 'cp-chat-hbtn cp-chat-history-delete', '×');
+      remove.type = 'button';
+      remove.title = `Delete "${row.title}"`;
+      remove.setAttribute('aria-label', `Delete chat ${row.title}`);
+      remove.addEventListener('click', () => {
+        removeSaved(row).catch(() => undefined);
+      });
+      line.append(open, remove);
+      panel.appendChild(line);
+    });
+    need(popup).appendChild(panel);
+    historyPanel = panel;
+    historyButton?.setAttribute('aria-expanded', 'true');
+  }
+
+  /** Deletes one saved conversation from the list (Yes/No first); the open one is then replaced by a new chat. */
+  async function removeSaved(row: CpChatSummary): Promise<void> {
+    const choice = await app().ui.confirm({ title: 'Delete chat', message: `Delete "${row.title}"? It is removed from this computer and cannot be brought back.`, buttons: ['Delete', 'Cancel'] });
+    if (choice !== 0) {
+      return;
+    }
+    const wasOpen = row.id === session.id;
+    if (wasOpen) {
+      resetConversation(false);
+      welcome();
+      await saveQueue;
+    }
+    await window.codepad.chats.remove(row.id).catch(() => false);
+    closeHistory();
+    await toggleHistory();
+  }
+
+  /** New chat: the current one is saved, then a new empty one starts with the welcome message. */
   function newConversation(): void {
+    resetConversation(true);
+    welcome();
+    need(input).focus();
+  }
+
+  /**
+   * Stops a running request and forgets the conversation (transcript, memory, log). `keep` saves the current conversation
+   * first; false drops it (Delete). Does not show the welcome message.
+   */
+  function resetConversation(keep: boolean): void {
+    if (keep) {
+      saveNow().catch(() => undefined);
+    } else if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    session = { id: null, title: '', created: null };
+    limitNoted = false;
+    closeHistory();
     conversation += 1;
     const running = job;
     if (starting) {
@@ -542,6 +877,7 @@
     }
     job = null;
     starting = null;
+    window.CodePadChatWeb.reset();
     setBusy(false);
     if (running) {
       app().ai.cancelChat(running.jobId).catch(() => undefined);
@@ -549,10 +885,12 @@
       running.onFail?.();
     }
     history = [];
+    chatLog = [];
+    currentTurn = undefined;
+    lastUserEntry = null;
+    lastUserNode = null;
     window.CodePadChatTools.reset();
     need(transcript).replaceChildren();
-    welcome();
-    need(input).focus();
   }
 
   // ---- sending -------------------------------------------------------------------------------
@@ -587,36 +925,257 @@
       }),
     scope: () => (app().settings.get('ai.chatScope') === 'all' ? 'all' : 'visible'),
     addRating,
+    setWebBusy: (text) => {
+      setBusy(text !== null);
+      if (text !== null) {
+        setWorking(text);
+      }
+    },
     remember: (question, answer) => {
       history.push({ role: 'user', content: question.slice(0, MAX_HISTORY_CHARS) });
       history.push({ role: 'assistant', content: answer.slice(0, MAX_HISTORY_CHARS) });
       history = history.slice(-MAX_HISTORY);
+      scheduleSave();
     },
   };
 
-  /** Runs the tool of the parsed action; an action without a tool is answered as a normal chat question. */
+  /** What the slash commands and '@' references need of this window. */
+  const slashHost: CodePadChatSlashHost = {
+    showRefs: (names) => {
+      if (lastUserNode) {
+        const row = el('div', 'cp-chat-refs');
+        names.forEach((name) => row.appendChild(el('span', 'cp-chat-ref', name)));
+        lastUserNode.appendChild(row);
+        scrollDown();
+      }
+      if (currentTurn) {
+        currentTurn.refs = names;
+      }
+    },
+    resend: (text) => {
+      submit(text).catch(() => undefined);
+    },
+    fillInput: (text) => fillInput(text),
+    newChat: () => newConversation(),
+    exportChat: () => exportChat(),
+  };
+
+  /** What CodePadWebIntent needs to tell a question about the open file from one about the world. */
+  function webIntentContext(): CodePadWebIntentContext {
+    const ctx = app();
+    const tab = ctx.tabs.active();
+    const context: CodePadWebIntentContext = { year: new Date().getFullYear(), openNames: ctx.tabs.list().map((entry) => entry.name) };
+    if (tab && tab.kind === 'text') {
+      const picked = ctx.editor.getModel() === tab.model ? ctx.editor.getSelection() : null;
+      const lastLine = Math.min(tab.model.getLineCount(), 200);
+      const range = picked && !picked.isEmpty() ? picked : { startLineNumber: 1, startColumn: 1, endLineNumber: lastLine, endColumn: tab.model.getLineMaxColumn(lastLine) };
+      context.fileSample = tab.model.getValueInRange(range).slice(0, 4000);
+    }
+    return context;
+  }
+
+  /**
+   * Runs a message: a known '/command' runs its slash command; '@' references are resolved first (one file becomes the
+   * named tab of the request); everything else goes to the tool of the parsed action, else the normal chat answer.
+   */
   async function handle(text: string): Promise<void> {
-    const intent = CodePadChatIntent.parseIntent(text, app().tabs.list().map((tab) => tab.name));
-    const tool = window.CodePadChatTools.get(intent.action) ?? window.CodePadChatTools.get('answer');
+    const parsed = CodePadChatCommands.parse(text);
+    // A fresh turn per message, so reference chips never change the turn of an earlier message.
+    currentTurn = { tool: parsed.command ? `/${parsed.command}` : 'answer' };
+    if (lastUserEntry) {
+      lastUserEntry.turn = currentTurn;
+    }
+    if (parsed.command) {
+      await window.CodePadChatSlash.run(parsed, text, services, slashHost);
+      return;
+    }
+    if (parsed.slash) {
+      bot(`/${parsed.word} is not a chat command, so it is handled as a normal message. Type /help for the list of commands.`);
+    }
+    let message = text;
+    if (/(?:^|[\s(])@/.test(text)) {
+      const resolved = await window.CodePadChatSlash.withRefs(text, services, slashHost);
+      if (resolved === null) {
+        return;
+      }
+      message = resolved;
+    }
+    const refs = currentTurn.refs;
+    const parsedIntent = CodePadChatIntent.parseIntent(message, app().tabs.list().map((tab) => tab.name));
+    // An '@' file reference (read from the message as typed) also names the whole file as the range.
+    const intent: CodePadChatIntent = { ...parsedIntent, wholeFile: parsedIntent.wholeFile || CodePadChatIntent.wholeFileRequest(text) };
+    let tool = window.CodePadChatTools.get(intent.action) ?? window.CodePadChatTools.get('answer');
+    // A plain question (no file action matched, not a revision of an answer card) that needs the web goes to Bob's web tool.
+    let web: CodePadWebNeed | undefined;
+    if (intent.action === 'answer' && intent.followUp === null) {
+      const need = CodePadWebIntent.detectWebNeed(text, webIntentContext());
+      const webTool = need.needed ? window.CodePadChatTools.get('web-answer') : undefined;
+      if (webTool) {
+        tool = webTool;
+        web = need;
+      }
+    }
+    const aboutTab = intent.target
+      ? app().tabs.list().find((entry) => entry.name.toLowerCase() === intent.target?.toLowerCase())
+      : app().tabs.active();
+    currentTurn = {
+      tool: tool ? tool.id : intent.action,
+      ...(aboutTab ? { target: aboutTab.name } : {}),
+      ...(aboutTab && aboutTab.kind === 'text' ? { mode: aboutTab.persist.readOnly ? ('Read Mode' as const) : ('Edit Mode' as const) } : {}),
+      ...(refs ? { refs } : {}),
+    };
+    if (lastUserEntry) {
+      lastUserEntry.turn = currentTurn;
+    }
     if (!tool) {
       bot('The chat tools are not available.');
       return;
     }
-    await tool.execute({ intent, question: text }, services);
+    await tool.execute({ intent, question: message, ...(web ? { web } : {}) }, services);
   }
 
-  async function send(): Promise<void> {
-    const box = need(input);
-    const text = box.value.trim();
-    if (!text || job || starting) {
+  /** Shows a user message and runs it (unless a request is running). */
+  async function submit(text: string): Promise<void> {
+    if (!text || job || starting || window.CodePadChatWeb.busy()) {
       return;
     }
-    box.value = '';
     addMessage('user', text);
     try {
       await handle(text);
     } catch (error) {
       bot(`Something went wrong: ${errorText(error)}`);
+    }
+  }
+
+  async function send(): Promise<void> {
+    const box = need(input);
+    const text = box.value.trim();
+    if (!text || job || starting || window.CodePadChatWeb.busy()) {
+      return;
+    }
+    box.value = '';
+    suggest?.close();
+    await submit(text);
+  }
+
+  // ---- Word export -----------------------------------------------------------------------------
+
+  type DocxParagraph = InstanceType<DocxModule['Paragraph']>;
+
+  /** Longest text of one entry in the export, so a huge diff card cannot make a huge document. */
+  const MAX_EXPORT_CHARS = 20000;
+  const pad2 = (value: number): string => String(value).padStart(2, '0');
+  /** Characters that are not allowed in Word's XML. */
+  const XML_UNSAFE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
+  const exportText = (text: string): string => text.replace(XML_UNSAFE, '').replace(/\r\n?/g, '\n').slice(0, MAX_EXPORT_CHARS);
+
+  /** Lines of a chat text as paragraphs; ``` fenced parts are set in a monospace font. Text is only ever a TextRun text. */
+  function textParagraphs(docx: DocxModule, text: string): DocxParagraph[] {
+    const { Paragraph, TextRun } = docx;
+    const paragraphs: DocxParagraph[] = [];
+    exportText(text).split(/^[ \t]*```.*$\n?/m).forEach((part, index) => {
+      const code = index % 2 === 1;
+      const lines = part.split('\n');
+      if (lines[lines.length - 1] === '') {
+        lines.pop();
+      }
+      lines.forEach((line) => {
+        paragraphs.push(
+          new Paragraph({
+            spacing: { after: code ? 0 : 80 },
+            children: [new TextRun(code ? { text: line, font: 'Consolas', size: 20 } : { text: line })],
+          }),
+        );
+      });
+    });
+    return paragraphs;
+  }
+
+  /** The active model's name, or 'unknown' when the list cannot be read. */
+  async function activeModelName(ctx: CodePadCtx): Promise<string> {
+    try {
+      const { models } = await ctx.ai.models.list();
+      return models.find((entry) => entry.active)?.label ?? 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** The whole conversation as a Word document (bytes). */
+  async function buildChatDocx(ctx: CodePadCtx, exportedAt: Date): Promise<Uint8Array> {
+    const docx = await ctx.libs.load('docx');
+    const { Document, Packer, Paragraph, TextRun, HeadingLevel } = docx;
+    const model = await activeModelName(ctx);
+    const meta = (text: string): DocxParagraph =>
+      new Paragraph({ spacing: { after: 40 }, children: [new TextRun({ text: exportText(text), italics: true, color: '595959', size: 18 })] });
+    const children: DocxParagraph[] = [
+      new Paragraph({ heading: HeadingLevel.TITLE, children: [new TextRun({ text: 'Chat with Bob' })] }),
+      new Paragraph({ children: [new TextRun({ text: `Exported: ${exportedAt.toLocaleString()}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `App version: ${ctx.app.version}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `Model: ${model}` })] }),
+      new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: 'Environment' })] }),
+      new Paragraph({ children: [new TextRun({ text: `Platform: ${ctx.app.platform}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `App version: ${ctx.app.version}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `Chat reading scope: ${services.scope() === 'all' ? 'whole file' : 'visible part'}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `Messages: ${chatLog.length}` })] }),
+      new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: 'Conversation' })] }),
+    ];
+    chatLog.forEach((entry, index) => {
+      const who = entry.role === 'user' ? 'You' : 'Bob';
+      children.push(
+        new Paragraph({
+          heading: HeadingLevel.HEADING_3,
+          spacing: { before: 200 },
+          children: [new TextRun({ text: `${index + 1}. ${who} - ${entry.at.toLocaleTimeString()}` })],
+        }),
+      );
+      const { turn } = entry;
+      if (turn) {
+        children.push(
+          meta(`Tool: ${turn.tool}${turn.target ? ` | File: ${turn.target}` : ''}${turn.mode ? ` | ${turn.mode}` : ''}${turn.refs && turn.refs.length > 0 ? ` | Refs: ${turn.refs.join(', ')}` : ''}`),
+        );
+      }
+      if (entry.title) {
+        children.push(meta(`Card: ${entry.title}`));
+      }
+      if (entry.buttons && entry.buttons.length > 0) {
+        children.push(meta(`Buttons offered: ${entry.buttons.join(', ')}`));
+      }
+      if (entry.clicked.length > 0) {
+        children.push(meta(`Buttons clicked: ${entry.clicked.join(', ')}`));
+      }
+      if (entry.rating) {
+        children.push(meta(`Was this helpful: ${entry.rating}`));
+      }
+      children.push(...textParagraphs(docx, entry.text));
+    });
+    const blob = await Packer.toBlob(new Document({ creator: 'CodePad', sections: [{ children }] }));
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  /** Download chat as Word (.docx): builds the document and saves it through the native Save As dialog. */
+  async function exportChat(): Promise<void> {
+    const ctx = app();
+    const say = (text: string): void => {
+      ctx.status.set(text);
+      addMessage('bot', text, false);
+    };
+    if (chatLog.length === 0) {
+      say('The chat is empty, so there is nothing to export.');
+      return;
+    }
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
+    try {
+      const bytes = await buildChatDocx(ctx, now);
+      const filePath = await window.codepad.saveAsDialog(`CodePad-chat-${stamp}.docx`, { filters: [{ name: 'Word Document', extensions: ['docx'] }] });
+      if (!filePath) {
+        return;
+      }
+      await window.codepad.writeBinary(filePath, bytes);
+      say(`Saved the chat as ${ctx.app.baseName(filePath)}.`);
+    } catch {
+      say('The chat could not be exported to Word.');
     }
   }
 
@@ -652,7 +1211,7 @@
    */
   function makeDraggable(handle: HTMLElement, target: DragTarget, partner: () => DragTarget | null): void {
     handle.addEventListener('pointerdown', (down) => {
-      if (down.button !== 0 || (down.target instanceof HTMLElement && down.target.closest('button, select') && down.target !== handle)) {
+      if (down.button !== 0 || (down.target instanceof Element && down.target.closest('button, select') && down.target !== handle)) {
         return;
       }
       const group = [target, partner()].filter((item): item is DragTarget => item !== null);
@@ -777,6 +1336,7 @@
   }
 
   function closePopup(): void {
+    closeHistory();
     need(popup).hidden = true;
     const icon = need(fab);
     icon.setAttribute('aria-expanded', 'false');
@@ -825,8 +1385,8 @@
     const icon = el('button', 'cp-chat-fab');
     icon.appendChild(robotIcon());
     icon.type = 'button';
-    icon.title = 'AI chat assistant (double-click or press Enter to open, drag to move)';
-    icon.setAttribute('aria-label', 'AI chat assistant');
+    icon.title = 'Bob, your AI assistant (double-click or press Enter to open, drag to move)';
+    icon.setAttribute('aria-label', 'Bob, AI chat assistant');
     icon.setAttribute('aria-haspopup', 'dialog');
     icon.setAttribute('aria-expanded', 'false');
     makeDraggable(icon, { node: icon, onMove: (pos) => { fabPos = pos; } }, popupTarget);
@@ -896,6 +1456,44 @@
     button.type = 'button';
     button.title = label;
     button.setAttribute('aria-label', label);
+    button.addEventListener('click', run);
+    return button;
+  }
+
+  type HeaderIcon = 'plus' | 'trash' | 'save' | 'download' | 'menu';
+
+  /** Stroke paths (24x24) of the header icons. */
+  const HEADER_ICONS: Readonly<Record<HeaderIcon, readonly string[]>> = {
+    plus: ['M12 5v14', 'M5 12h14'],
+    trash: ['M4 7h16', 'M10 11v6', 'M14 11v6', 'M6 7l1 13h10l1-13', 'M9 7V4h6v3'],
+    save: ['M5 3h11l3 3v15H5z', 'M8 3v6h8V3', 'M8 21v-7h8v7'],
+    download: ['M12 4v11', 'M7 11l5 5 5-5', 'M5 20h14'],
+    menu: ['M4 6h16', 'M4 12h16', 'M4 18h16'],
+  };
+
+  /** A header button drawn as an icon (it takes the colour of the text), with a tooltip and an accessible name. */
+  function iconButton(name: HeaderIcon, label: string, run: () => void): HTMLButtonElement {
+    const button = el('button', 'cp-chat-hbtn icon');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    HEADER_ICONS[name].forEach((d) => {
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    });
+    button.appendChild(svg);
     button.addEventListener('click', run);
     return button;
   }
@@ -984,11 +1582,18 @@
     const box = el('div', 'cp-chat-popup');
     box.hidden = true;
     box.setAttribute('role', 'dialog');
-    box.setAttribute('aria-label', 'AI chat assistant');
+    box.setAttribute('aria-label', 'Chat with Bob');
 
     const header = el('div', 'cp-chat-header');
-    header.appendChild(el('span', 'cp-chat-title', 'AI Chat Assistant'));
-    header.appendChild(headerButton('New chat', 'New chat (clears the conversation)', newConversation, 'text'));
+    header.appendChild(el('span', 'cp-chat-title', 'Bob'));
+    header.appendChild(iconButton('plus', 'New chat (the current one stays saved)', newConversation));
+    header.appendChild(iconButton('trash', 'Delete this chat', () => { deleteCurrent().catch(() => undefined); }));
+    header.appendChild(iconButton('save', 'Save this chat with a name', () => { saveWithName().catch(() => undefined); }));
+    header.appendChild(iconButton('download', 'Download this chat as a Word document (.docx)', () => { exportChat().catch(() => undefined); }));
+    historyButton = iconButton('menu', 'Saved chats', () => { toggleHistory().catch(() => undefined); });
+    historyButton.setAttribute('aria-haspopup', 'true');
+    historyButton.setAttribute('aria-expanded', 'false');
+    header.appendChild(historyButton);
     // Minimize hides the pop-up; the conversation stays and a double-click on the icon brings it back.
     minimizeButton = headerButton('–', 'Minimize the chat (double-click the chat icon to reopen)', closePopup);
     maximizeButton = headerButton('□', 'Maximize the chat', toggleMaximize);
@@ -996,6 +1601,10 @@
     const close = headerButton('×', 'Close the chat', closePopup, 'cp-chat-close');
     header.append(minimizeButton, maximizeButton, close);
     makeDraggable(header, { node: box, onMove: (pos) => { popupPos = pos; } }, fabTarget);
+    // Best effort when the window closes: the debounce may not have run yet.
+    window.addEventListener('pagehide', () => {
+      saveNow().catch(() => undefined);
+    });
 
     const toolbar = el('div', 'cp-chat-toolbar');
     modelSelect = buildModelSelect();
@@ -1011,9 +1620,13 @@
     input = el('textarea', 'cp-input cp-chat-input');
     input.rows = 2;
     input.maxLength = MAX_INSTRUCTION_CHARS;
-    input.placeholder = 'Ask or tell me what to do with a file (Enter sends, Shift+Enter adds a line)';
+    input.placeholder = 'Ask Bob, type / for commands or @ for files (Enter sends, Shift+Enter adds a line)';
     input.setAttribute('aria-label', 'Message');
     input.addEventListener('keydown', (event) => {
+      // The '/' and '@' popup takes its keys first (arrows, Enter/Tab to accept, Escape closes only the popup).
+      if (suggest && suggest.onKeyDown(event)) {
+        return;
+      }
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         send().catch(() => undefined);
@@ -1031,6 +1644,7 @@
       cancelJob().catch(() => undefined);
     });
     composer.append(input, sendButton, stopButton);
+    suggest = window.CodePadChatSlash.autocomplete(input, composer, services);
 
     box.append(header, toolbar, buildQuickActions(), transcript, statusLine, composer);
     addResizeHandles(box);
@@ -1047,7 +1661,28 @@
 
   /** The first message: what the assistant can do, with example prompts that fill the input. */
   function welcome(): void {
-    const node = bot('Hi! Tell me in plain words what to do with your files. I can read, summarize and analyze in both modes. I change text only in Edit Mode, only the selected text, and only after you press Apply. I can (click one to try it):');
+    const node = addMessage(
+      'bot',
+      "Hi, I'm Bob. Tell me in plain words what to do with your files. I can read, summarize and analyze in both modes. I change text only in Edit Mode, only the selected text (or an empty file), and only after you press Apply (an answer card's Insert button also works at the cursor without a selection). " +
+        'Type @ to pick an open tab or a file of the opened folder, and / at the start of a message for a command such as /copy, /merge, /compare or /help. ' +
+        'For questions about the world or recent news I can search the web: it is off by default, I ask before I go online, and I show my sources (/web, /search and /read work too). I can (click one to try it):',
+      false,
+    );
+    const quick = el('div', 'cp-chat-quickstart');
+    const helpButton = el('button', 'cp-button', '/help - list the commands');
+    helpButton.type = 'button';
+    helpButton.addEventListener('click', () => {
+      submit('/help').catch(() => undefined);
+    });
+    const refButton = el('button', 'cp-button', '@ - reference a file');
+    refButton.type = 'button';
+    refButton.title = 'Type @ in the message box and pick a file';
+    refButton.addEventListener('click', () => {
+      fillInput('@');
+      need(input).dispatchEvent(new Event('input'));
+    });
+    quick.append(helpButton, refButton);
+    node.appendChild(quick);
     const list = el('div', 'cp-chat-examples');
     window.CodePadChatTools.list().forEach((tool) => {
       const chip = el('button', 'cp-chat-example', tool.description);
@@ -1075,6 +1710,20 @@
     run: () => {
       togglePopup();
     },
+  });
+
+  CodePadCommands.register({
+    id: 'ai.web.toggle',
+    run(ctx) {
+      const next = ctx.settings.get('web.enabled') !== true;
+      ctx.settings.set('web.enabled', next);
+      ctx.status.set(next ? 'Web search for Bob: on (you are asked once per session before the first search)' : 'Web search for Bob: off');
+    },
+  });
+
+  CodePadCommands.register({
+    id: 'ai.chatExport',
+    run: () => exportChat(),
   });
 
   CodePadFeatures.register('ai-chat', {

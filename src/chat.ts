@@ -128,23 +128,47 @@ const codeOf = (error: unknown): string | undefined =>
     ? (error as { code: string }).code
     : undefined;
 
+const WEB_CUT = '\n[... remaining web sources omitted ...]';
+
 /**
- * Answers one chat request with a single model call. When the prompt does not fit the model (E_PROMPT_TOO_LONG)
- * the file excerpt is halved and the call repeated a few times.
+ * Cuts a web sources block (shared/webContext.ts) to `max` characters without leaving a source block open: when the
+ * cut falls inside a `<<<` block, the block is closed with `>>>` (the builder defuses those markers inside web text,
+ * so only its own delimiters exist).
+ * @param text The block.
+ * @param max Largest length.
+ * @returns The block, cut and closed when needed.
+ */
+export function fitWebContext(text: string, max: number): string {
+  if (text.length <= max) {
+    return text;
+  }
+  const closing = `${WEB_CUT}\n>>>`;
+  const cut = text.slice(0, Math.max(0, max - closing.length));
+  return cut.lastIndexOf('<<<') > cut.lastIndexOf('>>>') ? `${cut}${closing}` : `${cut}${WEB_CUT}`;
+}
+
+/**
+ * Answers one chat request with a single model call. Web sources share the file budget (the file keeps at least
+ * MIN_FILE_CHARS). When the prompt does not fit the model (E_PROMPT_TOO_LONG) the file excerpt and the web sources
+ * are halved and the call repeated a few times.
  * @param job Request, limits and the generation primitive.
  * @returns The cleaned text and warnings.
  * @throws {Error} `E_ABORTED` when cancelled; `E_EMPTY` when the model produced no text; the primitive's own errors.
  */
-export async function runChat({ instruction, hint, fileName, fileText, history, output, limits, complete, signal }: ChatJob): Promise<ChatResult> {
+export async function runChat({ instruction, hint, fileName, fileText, history, output, webContext, limits, complete, signal }: ChatJob): Promise<ChatResult> {
   const warnings: string[] = [];
-  let fileChars = limits.maxFileChars;
+  const webText = webContext !== undefined && webContext.trim() !== '' ? webContext : '';
+  const hasWeb = webText !== '';
+  let webChars = Math.min(webText.length, limits.maxFileChars);
+  let fileChars = Math.max(MIN_FILE_CHARS, limits.maxFileChars - webChars);
   for (let attempt = 1; ; attempt += 1) {
     if (signal?.aborted) {
       throw Object.assign(new Error('The request was cancelled.'), { name: 'AbortError', code: 'E_ABORTED' });
     }
     const shown = fileText === undefined ? undefined : excerpt(fileText, fileChars);
+    const web = hasWeb ? fitWebContext(webText, webChars) : undefined;
     const { spec, gen } = prompts.buildChatPrompt(
-      { instruction, hint, fileName, fileText: shown, history: fitHistory(history, limits.maxHistoryChars), output },
+      { instruction, hint, fileName, fileText: shown, history: fitHistory(history, limits.maxHistoryChars), output, webContext: web },
       limits.maxTokens,
     );
     try {
@@ -152,16 +176,22 @@ export async function runChat({ instruction, hint, fileName, fileText, history, 
       if (fileText !== undefined && shown !== fileText) {
         warnings.push('The file is longer than the model can read, so only its start and end were used.');
       }
+      if (hasWeb && web !== webText) {
+        warnings.push('The web sources were longer than the model can read, so only their start was used.');
+      }
       const text = shapeParagraphs(cleanChatAnswer(raw, output), instruction);
       if (text === '') {
         throw Object.assign(new Error('The model returned no text.'), { code: 'E_EMPTY' });
       }
       return { text, warnings };
     } catch (error) {
-      if (codeOf(error) !== 'E_PROMPT_TOO_LONG' || attempt >= MAX_FIT_ATTEMPTS || fileText === undefined || fileChars <= MIN_FILE_CHARS) {
+      const canShrinkFile = fileText !== undefined && fileChars > MIN_FILE_CHARS;
+      const canShrinkWeb = webChars > MIN_FILE_CHARS;
+      if (codeOf(error) !== 'E_PROMPT_TOO_LONG' || attempt >= MAX_FIT_ATTEMPTS || (!canShrinkFile && !canShrinkWeb)) {
         throw error;
       }
       fileChars = Math.max(MIN_FILE_CHARS, Math.floor(fileChars / 2));
+      webChars = canShrinkWeb ? Math.max(MIN_FILE_CHARS, Math.floor(webChars / 2)) : webChars;
     }
   }
 }

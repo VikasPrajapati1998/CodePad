@@ -128,6 +128,11 @@
     'ai.summaryMaxChars': int(2000000, 10000, 2000000),
     'ai.chunkTokens': int(1500, 600, 2400),
     'ai.summaryCache': bool(true),
+    'web.enabled': bool(false),
+    'web.maxPages': int(3, 1, 5),
+    'web.maxCharsPerPage': int(6000, 1000, 20000),
+    // Format and the native confirmation are enforced in main (main.ts settings:set, webUrl.normalizeSearxngBase).
+    'web.searxngUrl': { type: 'string', default: '', maxLen: 200 },
     'keybindings': { type: 'map', default: {}, valueType: 'accelerator', maxItems: MAX_KEYBINDINGS },
   });
 

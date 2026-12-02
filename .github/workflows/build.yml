@@ -10,7 +10,49 @@ permissions:
   contents: read
 
 jobs:
+  # V8 snapshots are architecture specific, so Obscura is built natively for each macOS architecture. The macOS
+  # runner of the build job is arm64; the Intel binary is built here and handed over as an artifact.
+  obscura-macos-x64:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: third_party/obscura -> ../../.build/obscura
+
+      - name: Configure libclang (macOS)
+        run: |
+          XCODE_PATH="$(xcode-select -p)"
+          SDK_PATH="$(xcrun --show-sdk-path)"
+          echo "SDKROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-isystem $SDK_PATH/usr/include/c++/v1" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$XCODE_PATH/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+
+      - name: Repair incomplete V8 cache
+        run: |
+          # rust-cache removes gn_out but can retain V8's build-script metadata.
+          if [[ ! -s .build/obscura/release/gn_out/obj/librusty_v8.a ]]; then
+            rm -f -- .build/obscura/release/gn_out/obj/librusty_v8.a .build/obscura/release/gn_out/obj/librusty_v8.sum
+            (cd third_party/obscura && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.build/obscura" cargo clean --release -p v8) || true
+          fi
+
+      - run: npm run build:obscura
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-darwin-x64
+          if-no-files-found: error
+          path: resources/obscura/darwin-x64
+
   build:
+    needs: obscura-macos-x64
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +84,49 @@ jobs:
       - name: Install the Intel macOS AI engine package
         if: matrix.name == 'macos'
         run: npm install --no-save --ignore-scripts --os=darwin --cpu=x64 @node-llama-cpp/mac-x64@3.22.1
+
+      # Obscura (Rust). dist:* runs npm run build:obscura for the runner's own platform and architecture.
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: third_party/obscura -> ../../.build/obscura
+
+      - name: Install Obscura build dependencies (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev llvm-dev
+
+      - name: Configure libclang (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          XCODE_PATH="$(xcode-select -p)"
+          SDK_PATH="$(xcrun --show-sdk-path)"
+          echo "SDKROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-isystem $SDK_PATH/usr/include/c++/v1" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$XCODE_PATH/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+
+      - name: Configure libclang (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
+
+      - name: Repair incomplete V8 cache
+        if: matrix.name != 'windows'
+        run: |
+          # rust-cache removes gn_out but can retain V8's build-script metadata.
+          if [[ ! -s .build/obscura/release/gn_out/obj/librusty_v8.a ]]; then
+            rm -f -- .build/obscura/release/gn_out/obj/librusty_v8.a .build/obscura/release/gn_out/obj/librusty_v8.sum
+            (cd third_party/obscura && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.build/obscura" cargo clean --release -p v8) || true
+          fi
+
+      - name: Download the Intel macOS Obscura binaries
+        if: matrix.name == 'macos'
+        uses: actions/download-artifact@v4
+        with:
+          name: obscura-darwin-x64
+          path: resources/obscura/darwin-x64
 
       - run: npm run ${{ matrix.script }} -- --publish never
 

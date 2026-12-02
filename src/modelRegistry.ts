@@ -1,7 +1,7 @@
 /**
  * Model registry (main process). Owns the list of selectable AI models, which one is active and the per-model
  * consent, persisted in the HMAC-signed `userData/models.json`. API keys live in secretStore.ts, never here.
- * The built-in Qwen3 entry is fixed; a file that fails its signature drops every user model (builtin only).
+ * The built-in Qwen3.5 entry is fixed; a file that fails its signature drops every user model (builtin only).
  * Local file paths are supplied by main as a separate trusted argument to `add`, never by the renderer.
  */
 
@@ -21,6 +21,7 @@ const MAX_MODEL_NAME = 200;
 const MAX_URL = 300;
 const MIN_CONTEXT = 1024;
 const MAX_CONTEXT = 2000000;
+/** Stable id of the built-in model (the string predates the switch to Qwen3.5; renaming it would need a migration). */
 export const BUILTIN_ID = 'builtin-qwen3';
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const OLLAMA_FILE = /^[0-9a-f]{64}\.gguf$/;
@@ -159,8 +160,8 @@ const KINDS: Readonly<Record<ModelKind, KindRules>> = Object.freeze({
 const BUILTIN: Readonly<ModelEntry> = Object.freeze({
   id: BUILTIN_ID,
   kind: 'builtin',
-  label: 'Qwen3-0.6B (built-in)',
-  modelName: 'qwen3-0.6b',
+  label: 'Qwen3.5-0.8B (built-in)',
+  modelName: 'qwen3.5-0.8b',
   baseUrl: '',
   enabled: true,
   addedAt: 0,

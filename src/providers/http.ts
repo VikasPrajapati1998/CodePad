@@ -168,7 +168,11 @@ function retryDelay(response: Response, attempt: number): number {
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(header, BACKOFF_MS[attempt] ?? BACKOFF_MS[BACKOFF_MS.length - 1]));
 }
 
-async function readCapped(response: Response, maxBytes: number): Promise<string> {
+/**
+ * Reads a response body as UTF-8, aborting past `maxBytes` (also used by the web tool's plain transport).
+ * @throws {ProviderError} E_TOO_LARGE.
+ */
+export async function readCapped(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) {
     return '';
   }
@@ -237,9 +241,10 @@ function statusError(status: number, body: string, secrets: readonly (string | n
   return new ProviderError('E_BAD_REQUEST', `The server refused the request (HTTP ${status})${suffix}`, { status });
 }
 
-type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
-function getFetch(): FetchFn {
+/** Electron's `net.fetch` (Chromium network stack) in the app, the global fetch in unit tests. */
+export function getFetch(): FetchFn {
   try {
     const { net } = require('electron') as typeof import('electron');
     if (net && typeof net.fetch === 'function') {

@@ -1,15 +1,15 @@
-CodePad third-party notices (AI features)
+CodePad third-party notices (AI features and bundled tools)
 
-CodePad's own code is MIT licensed (see LICENSE). The AI features use the components below.
+CodePad's own code is MIT licensed (see LICENSE). The AI features and the bundled browser use the components below.
 The licenses of the other bundled libraries (Monaco Editor, pdf.js, pdf-lib, mammoth, docx, SheetJS,
 iconv-lite) are shipped next to those libraries.
 
-AI model: Qwen3-0.6B
+AI model: Qwen3.5-0.8B
   Copyright (c) Alibaba Cloud, Qwen team. Apache License 2.0.
   https://www.apache.org/licenses/LICENSE-2.0
   The model file is NOT part of the CodePad installers. It is downloaded once, during installation or on
-  first use of the AI features, from registry.ollama.ai (Hugging Face Qwen/Qwen3-0.6B-GGUF as a backup),
-  and is checked against a fixed SHA-256 fingerprint. CodePad does not modify it.
+  first use of the AI features, from registry.ollama.ai (text weights only), and is checked against a fixed
+  SHA-256 fingerprint. CodePad does not modify it.
 
 Spell checking: nspell 2.1.5 (MIT, Titus Wormer) with the Hunspell American-English dictionary of the
   dictionary-en 4.0.0 package (MIT AND BSD; the word list derives from SCOWL and Hunspell en_US, see the
@@ -23,6 +23,15 @@ Inference library: llama.cpp / ggml (prebuilt binaries shipped in the @node-llam
   installed platform)
   Copyright (c) the ggml authors. MIT License.
   https://github.com/ggml-org/llama.cpp
+
+Headless browser: Obscura (commit efe1c95962b33935fe9c53851566211074efe147)
+  Copyright (c) the Obscura contributors. Apache License 2.0 (the full text is shipped as
+  third_party/obscura/LICENSE inside the application folder).
+  https://github.com/h4ckf0r0day/obscura
+  Built from the unmodified source in third_party/obscura (default features only) and shipped as the
+  obscura and obscura-worker executables in the resources/obscura folder. The Rust crates it is built from are
+  listed, with exact versions, in third_party/obscura/Cargo.lock (shipped next to its LICENSE). On Windows the
+  Microsoft Visual C++ runtime DLLs may be shipped next to the executables (Microsoft redistributables).
 
 Packages node-llama-cpp depends on (installed from npm, shipped unmodified), by license:
 

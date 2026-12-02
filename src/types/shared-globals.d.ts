@@ -80,6 +80,14 @@ type SettingsValues = {
   'ai.summaryMaxChars': number;
   'ai.chunkTokens': number;
   'ai.summaryCache': boolean;
+  /** Bob's web search (off by default); main refuses every web request while it is false. */
+  'web.enabled': boolean;
+  /** Result pages a search opens and reads (1-5). */
+  'web.maxPages': number;
+  /** Characters of text kept per page (1000-20000). */
+  'web.maxCharsPerPage': number;
+  /** Optional self-hosted SearXNG base URL ('' = off); changed only after a native confirmation in main. */
+  'web.searxngUrl': string;
   /** Command id -> accelerator ('' unbinds). */
   keybindings: Record<string, string>;
 };

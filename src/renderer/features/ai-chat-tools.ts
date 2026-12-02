@@ -15,7 +15,7 @@
   const FIND_DEPTH = 3;
   const FIND_MAX_DIRS = 300;
   const NO_CHANGE_HINT =
-    'The AI proposed no changes. The built-in Qwen3 model is small and often ignores such instructions; a larger model in AI > Manage Models follows them better.';
+    'The AI proposed no changes. The built-in Qwen3.5 model is small and often ignores such instructions; a larger model in AI > Manage Models follows them better.';
   /** Used when the active model's limits cannot be read. */
   const DEFAULT_LIMITS: CpAiChatLimits = { contextTokens: 4096, maxOutputTokens: 1024, maxFileChars: 4500, local: true };
   /** Document context sent with each part of a long edit. */
@@ -158,6 +158,8 @@
     text: string;
     /** The cursor as an offset inside `text`, or undefined when it is outside the selection. */
     cursor: number | undefined;
+    /** The request named the whole file, so all of its text is the range (no selection). */
+    whole?: boolean;
   }
 
   function scopeOf(s: CodePadChatServices, tab: CodePadTextTab, selected: { start: number; end: number }): EditScope {
@@ -173,11 +175,32 @@
     };
   }
 
-  const NEEDS_SELECTION = 'In Edit Mode I only change the selected text.';
+  const NEEDS_SELECTION = 'In Edit Mode I only change the selected text (or a file that is still empty, or all of it when you ask for the whole file).';
+  const WHOLE_FILE_HINT = 'To change all of the file, say so ("delete all the content of this file") or add @file.';
+
+  /** The whole text of a tab as the scope when it is empty or only white space (nothing to select), else null. */
+  function emptyScope(s: CodePadChatServices, tab: CodePadTextTab): EditScope | null {
+    const full = s.lfText(tab);
+    return full.trim() === '' ? { tab, full, start: 0, end: full.length, text: full, cursor: undefined } : null;
+  }
+
+  /** The whole text of a tab as the scope of an explicit whole-file request; null (after saying why) for a large tab. */
+  function wholeScope(s: CodePadChatServices, tab: CodePadTextTab): EditScope | null {
+    if (s.ctx.large.isLarge(tab)) {
+      s.ctx.large.notAvailable(tab, 'Changing the whole file');
+      s.bot(`${tab.name} is a large file (only part of it is loaded), so the whole file cannot be changed from the chat. Select the text to change instead.`);
+      return null;
+    }
+    const full = s.lfText(tab);
+    const cursor = cursorOffset(s, tab);
+    return { tab, full, start: 0, end: full.length, text: full, cursor, whole: true };
+  }
 
   /**
    * The scope of a content change for the file the intent names: the file must be in Edit Mode (else the Read Mode
-   * notice is shown) and have a selection (else the user is told to select first). Null after saying why.
+   * notice is shown) and have a selection, be empty (then the whole empty text is the range), or the request must name
+   * the whole file (`intent.wholeFile`: "all the content of this file", @file). Otherwise the user is told to select
+   * first. Null after saying why.
    */
   function editScope(s: CodePadChatServices, intent: CodePadChatIntent): EditScope | null {
     const tab = s.resolveTextTab(intent, true);
@@ -186,7 +209,14 @@
     }
     const selected = selectionOffsets(s, tab);
     if (!selected) {
-      s.bot(`${NEEDS_SELECTION} Select the text in ${tab.name} that should change, then ask again.`);
+      const empty = emptyScope(s, tab);
+      if (empty) {
+        return empty;
+      }
+      if (intent.wholeFile) {
+        return wholeScope(s, tab);
+      }
+      s.bot(`${NEEDS_SELECTION} Select the text in ${tab.name} that should change, then ask again. ${WHOLE_FILE_HINT}`);
       return null;
     }
     return scopeOf(s, tab, selected);
@@ -424,23 +454,19 @@
     const replacement = text.trim() === '' ? text : text.replace(/\s+$/, '') + trailing;
     const firstLine = scope.full.slice(0, scope.start).split('\n').length;
     const lastLine = scope.full.slice(0, scope.end).split('\n').length;
-    const where = `Only the selected text (${firstLine === lastLine ? `line ${firstLine}` : `lines ${firstLine} to ${lastLine}`}) is changed.`;
+    let where: string;
+    if (scope.start === 0 && scope.full.trim() === '' && scope.end === scope.full.length) {
+      where = 'The file is empty, so the text is written into it.';
+    } else if (scope.whole) {
+      where = `You asked for the whole file, so all of ${CodePadSearchCore.displayName(scope.tab.name)} is the range.`;
+    } else {
+      where = `Only the selected text (${firstLine === lastLine ? `line ${firstLine}` : `lines ${firstLine} to ${lastLine}`}) is changed.`;
+    }
     proposeEdit(s, scope.tab, scope.full, scope.full.slice(0, scope.start) + replacement + scope.full.slice(scope.end), warnings, note ? `${where} ${note}` : where, label);
   }
 
-  /** Options of a new-file card. */
-  interface NewFileProposal {
-    title: string;
-    suggested: string;
-    fallbackExt: string;
-    content: string;
-    warnings: string[];
-    /** Folder the file is created in; null opens an untitled tab instead. */
-    dir: string | null;
-  }
-
-  /** Card for a new file (create / extract / duplicate): editable name, content preview, Create never overwrites. */
-  function proposeNewFile(s: CodePadChatServices, proposal: NewFileProposal): void {
+  /** Card for a new file (create / extract / duplicate, /new, /merge): editable name, content preview, Create never overwrites. */
+  function proposeNewFile(s: CodePadChatServices, proposal: CodePadChatNewFile): void {
     const { ctx, el } = s;
     const nameInput = el('input', 'cp-input');
     nameInput.type = 'text';
@@ -484,6 +510,8 @@
     title?: string;
     /** Runs the same request again (the Regenerate button); omitted when there is nothing to re-run. */
     regenerate?: () => Promise<void>;
+    /** The user's request, to drop an answer's repeat of it when formatting. */
+    prompt?: string;
   }
 
   /** The newest answer card: follow-ups ("append it to my document") and revisions ("make it shorter") use its text. */
@@ -503,9 +531,9 @@
   }
 
   /**
-   * Shows an answer with its actions: Insert after selection / Replace selection (one undo step each, Edit Mode and a
-   * selection needed; nothing else of the file is touched), Copy, Regenerate, Shorten / Expand / Continue (revise this
-   * answer), Discard and Revert. Without an open text file Insert opens the text in a new untitled tab.
+   * Shows an answer with its actions: Insert (after the selection, else at the cursor) / Replace selection (one undo step
+   * each, Edit Mode needed, Replace also a selection; nothing else of the file is touched), Copy, Regenerate, Format
+   * (local), Shorten / Expand / Continue (revise this answer), Discard and Revert. Without an open text file Insert opens the text in a new untitled tab.
    */
   function proposeInsert(s: CodePadChatServices, answer: string, warnings: string[], options: AnswerOptions = {}): void {
     const { ctx, el } = s;
@@ -515,7 +543,7 @@
       el(
         'div',
         'cp-chat-note',
-        'Nothing changes until you choose an action. In Edit Mode, Insert after selection and Replace selection change only the selected text; Copy, Shorten, Expand and Continue never touch the file.',
+        'Nothing changes until you choose an action. In Edit Mode, Insert adds the text after the selection (or at the cursor when nothing is selected) and Replace selection replaces only the selected text; one long line is formatted first. Copy, Format, Shorten, Expand and Continue never touch the file.',
       ),
     ];
     // Where the text went, so Revert can take it out again; inserting after an undo puts it in afresh.
@@ -534,6 +562,9 @@
       const { model } = placed.tab;
       return model.getValueInRange(placedRange(model, placed.start, placed.text)).replace(/\r\n/g, '\n') === placed.text;
     };
+    // A one-line answer with an inline list (or many sentences) is formatted as it goes into the file.
+    const formatted = CodePadAnswerFormat.needsFormat(answer);
+    const content = formatted ? CodePadAnswerFormat.formatAnswer(answer, options.prompt).trimEnd() : answer;
     const place = (mode: 'after' | 'selection'): void => {
       if (stillThere()) {
         return;
@@ -541,7 +572,7 @@
       const tab = activeTextTab(s);
       if (!tab) {
         if (mode === 'after') {
-          ctx.tabs.openText({ content: answer });
+          ctx.tabs.openText({ content });
           s.doneNote('There was no open text file, so the text was opened in a new tab.');
         } else {
           s.doneNote('There is no open text file with a selection; nothing was replaced.');
@@ -552,21 +583,40 @@
         s.readModeNotice(tab);
         return;
       }
-      const selection = ctx.editor.getModel() === tab.model ? ctx.editor.getSelection() : null;
-      if (!selection || selection.isEmpty()) {
-        s.doneNote(`${NEEDS_SELECTION} Select the text in ${tab.name} first (the answer ${mode === 'after' ? 'goes right after it' : 'replaces it'}), then click again.`);
+      const picked = ctx.editor.getModel() === tab.model ? ctx.editor.getSelection() : null;
+      const selected = picked && !picked.isEmpty() ? picked : null;
+      const blank = emptyScope(s, tab) !== null;
+      if (!selected && !blank && mode === 'selection') {
+        s.doneNote(`${NEEDS_SELECTION} Select the text in ${tab.name} to replace it first, then click again. Insert works without a selection.`);
         return;
       }
       let range: monaco.IRange;
-      let text = answer;
-      if (mode === 'selection') {
-        range = selection;
-      } else {
-        const end = selection.getEndPosition();
+      let text = content;
+      if (!selected && blank) {
+        // An empty file has nothing to select: the whole (empty) text is the range.
+        range = tab.model.getFullModelRange();
+      } else if (selected && mode === 'selection') {
+        range = selected;
+      } else if (selected) {
+        const end = selected.getEndPosition();
         range = { startLineNumber: end.lineNumber, startColumn: end.column, endLineNumber: end.lineNumber, endColumn: end.column };
         // A selection that ends at the end of a line: the answer starts on a new line instead of joining that line.
         if (end.column === tab.model.getLineMaxColumn(end.lineNumber)) {
-          text = `\n${answer}`;
+          text = `\n${content}`;
+        }
+      } else {
+        // No selection: at the cursor's line (a blank line is used as it is, else the text goes on a new line after it); a
+        // tab without a cursor takes the end of the file.
+        if (ctx.large.isLarge(tab)) {
+          ctx.large.notAvailable(tab, 'Inserting without a selection');
+          return;
+        }
+        const cursor = ctx.editor.getModel() === tab.model ? ctx.editor.getPosition() : null;
+        const line = cursor ? cursor.lineNumber : tab.model.getLineCount();
+        const column = tab.model.getLineMaxColumn(line);
+        range = { startLineNumber: line, startColumn: column, endLineNumber: line, endColumn: column };
+        if (tab.model.getLineContent(line).trim() !== '') {
+          text = `\n${content}`;
         }
       }
       const start = tab.model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
@@ -577,10 +627,22 @@
       placed = { tab, start, original, text };
       card.classList.remove('discarded');
       card.classList.add('applied');
+      if (formatted) {
+        s.doneNote('The answer was one long line, so it was formatted into a list or paragraphs first.');
+      }
+    };
+    const format = (): void => {
+      const result = CodePadAnswerFormat.formatAnswer(answer, options.prompt).trimEnd();
+      if (result === answer.trim()) {
+        s.doneNote('The answer is already formatted.');
+        return;
+      }
+      card.classList.add('discarded');
+      proposeInsert(s, result, warnings, options);
     };
     const revise = (instruction: string): Promise<void> => revisePending(s, instruction, answer, card);
     const actions: CodePadChatCardAction[] = [
-      { label: 'Insert after selection', primary: true, run: () => place('after') },
+      { label: 'Insert', primary: true, run: () => place('after') },
       { label: 'Replace selection', run: () => place('selection') },
     ];
     actions.push(
@@ -603,6 +665,7 @@
       });
     }
     actions.push(
+      { label: 'Format', run: format },
       { label: 'Shorten', run: () => revise('Make this text shorter and more concise; keep its meaning, facts and language.') },
       { label: 'Expand', run: () => revise('Expand this text with more detail and explanation; keep its facts, style and language.') },
       {
@@ -1303,7 +1366,7 @@
           s.bot('The model only repeated your message. Ask again with more detail, for example the topic or the file you mean.');
           return;
         }
-        proposeInsert(s, text, warnings, { regenerate: () => runAnswer(s, intent, question, variant + 1) });
+        proposeInsert(s, text, warnings, { regenerate: () => runAnswer(s, intent, question, variant + 1), prompt: intent.instruction });
         s.remember(question, text);
       },
     });
@@ -1317,6 +1380,63 @@
     needsAi: true,
     execute({ intent, question }, s) {
       return runAnswer(s, intent, question, 0);
+    },
+  };
+
+  /**
+   * Answers from web sources (the web block is data for the model, never instructions); the card appends the Sources line
+   * and keeps Insert / Copy / Format ... . Regenerate asks the model again with the same sources (no new search).
+   */
+  async function answerWithWeb(
+    s: CodePadChatServices,
+    request: { question: string; instruction: string; acquired: CodePadWebFound; title?: string },
+    variant = 0,
+  ): Promise<void> {
+    const { question, instruction, acquired, title } = request;
+    const block = CodePadWebContext.build(acquired.result, acquired.budget);
+    if (block === '') {
+      s.bot('None of the pages could be read, so there is no text to answer from. Open a source above to read it yourself.');
+      return;
+    }
+    const line = CodePadWebContext.sourcesLine(acquired.result);
+    await s.runAi({
+      instruction: variant > 0 ? `${instruction}${VARIANT_NOTE}` : instruction,
+      tab: null,
+      output: 'answer',
+      withHistory: true,
+      webContext: block,
+      onDone: (raw, warnings) => {
+        const text = raw.trim();
+        if (text === '' || echoesRequest(text, instruction)) {
+          s.bot('The model gave no usable answer from the sources. They are listed above: open them to read the details, or ask again.');
+          return;
+        }
+        proposeInsert(s, line === '' ? text : `${text}\n\n${line}`, warnings, {
+          title: title ?? 'Answer from the web',
+          regenerate: () => answerWithWeb(s, request, variant + 1),
+          prompt: instruction,
+        });
+        s.remember(question, text);
+      },
+    });
+  }
+
+  /** Bob's web answer: the chat selects it when CodePadWebIntent finds that the question needs the web (and no file action matched). */
+  const webAnswer: CodePadChatTool = {
+    id: 'web-answer',
+    title: 'Web',
+    description: 'Ask about the world or recent facts: Bob searches the web (when turned on) and cites the sources',
+    example: 'What is the weather in Pune today?',
+    needsAi: true,
+    async execute({ intent, question, web }, s) {
+      const found = web && web.needed ? web : { needed: true, query: CodePadWebIntent.cleanQuery(question), reason: 'explicit' as const };
+      const isUrl = found.reason === 'url';
+      const acquired = await window.CodePadChatWeb.acquire(s, { kind: isUrl ? 'url' : 'search', text: found.query, offer: 'detected', canAnswerWithout: !isUrl });
+      if (acquired.status === 'without') {
+        await runAnswer(s, intent, question, 0);
+      } else if (acquired.status === 'ok') {
+        await answerWithWeb(s, { question, instruction: intent.instruction, acquired: acquired.found });
+      }
     },
   };
 
@@ -1356,8 +1476,17 @@
   }
 
   /** The topic of a "write something about X" request ("related to / about / on X"), without the word limit and file words. */
+  /** The request without a placement clause ("... and insert it into @file", "then put it in this file") and without '@' references. */
+  function withoutPlacement(request: string): string {
+    return request
+      .replace(/\s*[,;]?\s*\b(?:and\s+)?(?:then\s+)?(?:insert|put|add|place|paste|save|type|write)\s+(?:it|them|this|that)\b.*$/i, '')
+      .replace(/(?:^|\s)@\S+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
   function contentTopic(request: string): string {
-    const cleaned = request.replace(/\s*[.,;]?\s*\b(?:do not|don't|not more than|no more than|max(?:imum)?|within|under|up to|at most|limit(?:ed)?)\b.*$/i, '').trim();
+    const cleaned = withoutPlacement(request).replace(/\s*[.,;]?\s*\b(?:do not|don't|not more than|no more than|max(?:imum)?|within|under|up to|at most|limit(?:ed)?)\b.*$/i, '').trim();
     const marked = /\b(?:related to|relating to|about|regarding|on the topic of|on)\s+(.+)$/i.exec(cleaned);
     return (marked ? marked[1] : '')
       .replace(/\b(?:in|into|to|inside|within)\s+(?:this|the|current|that|my)\s+(?:file|document|doc|tab|text)\b/gi, '')
@@ -1367,7 +1496,7 @@
 
   /** The request without its leading "insert / write ..." verb and file words (what to write, for code and data). */
   function contentTask(request: string): string {
-    return request
+    return withoutPlacement(request)
       .replace(/\s*[.,;]?\s*\b(?:do not|don't|not more than|no more than|max(?:imum)?|within|under|up to|at most|limit(?:ed)?)\b.*$/i, '')
       .replace(/^(?:please\s+|can you\s+|could you\s+|would you\s+)*(?:insert|write|add|generate|compose|draft|produce|put|type)\s+/i, '')
       .replace(/\b(?:in|into|to|inside)\s+(?:this|the|current|that|my)\s+(?:file|document|doc|tab|text)\b/gi, '')
@@ -1440,12 +1569,13 @@
         await revisePending(s, intent.instruction, source, pending ? pending.card : null);
         return;
       }
-      // The new content goes into the file only after or over the selected text, so a selection is needed up front.
-      const scope = editScope(s, intent);
-      if (!scope) {
+      // The text is only proposed in an answer card; Insert (after the selection, else at the cursor or the end of the
+      // file) and Replace selection take the file's own rules, so no selection is needed here. The file must be in Edit Mode.
+      const tab = s.resolveTextTab(intent, true);
+      if (!tab) {
         return;
       }
-      await runWriteContent(s, intent, scope.tab, 0);
+      await runWriteContent(s, intent, tab, 0);
     },
   };
 
@@ -2069,6 +2199,34 @@
     },
   };
 
+  /** Re-reads the Explorer tree after a chat file operation (there is no watcher). */
+  function refreshExplorer(s: CodePadChatServices): void {
+    s.ctx.commands.execute('explorer.refresh').catch(() => undefined);
+  }
+
+  /** True when `child` is `parent` or lies inside it (either separator). */
+  function isUnder(child: string, parent: string): boolean {
+    const a = child.replace(/\\/g, '/').toLowerCase();
+    const b = parent.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return a === b || a.startsWith(`${b}/`);
+  }
+
+  /**
+   * Moves a file or folder to the trash through main (which asks Yes/No natively and refuses the opened folder). Open
+   * tabs of it stay open as modified, file-less tabs (the Explorer rule), and the Explorer is re-read.
+   */
+  async function trashPath(s: CodePadChatServices, target: string): Promise<CpFileOpResult> {
+    const trashed = await s.ctx.files.trash(target);
+    if (trashed.ok) {
+      s.ctx.tabs
+        .list()
+        .filter((tab) => tab.path !== null && isUnder(tab.path, target))
+        .forEach((tab) => s.ctx.tabs.fileGone(tab));
+      refreshExplorer(s);
+    }
+    return trashed;
+  }
+
   const deleteFile: CodePadChatTool = {
     id: 'delete-file',
     title: 'Delete',
@@ -2076,7 +2234,7 @@
     example: 'Delete notes.txt',
     needsAi: false,
     execute({ intent }, s) {
-      const { ctx, el } = s;
+      const { el } = s;
       const tab = s.resolveTab(intent);
       if (!tab) {
         return;
@@ -2086,7 +2244,7 @@
         s.bot(`${tab.name} is not saved, so it has no file to delete. Close the tab to discard it.`);
         return;
       }
-      const note = tab.dirty ? ' Its unsaved changes will be lost.' : '';
+      const note = ' Its tab stays open without a file (with any unsaved text), so you can still save it elsewhere.';
       s.addCard(
         `Delete ${CodePadSearchCore.displayName(tab.name)}?`,
         [el('div', 'cp-chat-note', `The file is moved to the trash, so you can restore it from there. You are asked once more before it happens.${note}`)],
@@ -2095,17 +2253,12 @@
             label: 'Move to trash',
             primary: true,
             run: async () => {
-              const trashed = await ctx.files.trash(filePath);
+              const trashed = await trashPath(s, filePath);
               if (!trashed.ok) {
                 s.doneNote('cancelled' in trashed && trashed.cancelled ? 'Cancelled. The file was not deleted.' : trashed.message || 'The file could not be deleted.');
                 return;
               }
-              if (ctx.tabs.list().includes(tab)) {
-                // The file is gone, so the save prompt of a modified tab is pointless.
-                tab.dirty = false;
-                await ctx.tabs.close(tab, { force: true });
-              }
-              s.doneNote(`${CodePadSearchCore.displayName(tab.name)} was moved to the trash.`);
+              s.doneNote(`${CodePadSearchCore.displayName(tab.name)} was moved to the trash. Its tab stays open without a file; close it or save it somewhere else.`);
             },
           },
           { label: 'Discard', run: () => s.doneNote('Discarded. The file was not deleted.') },
@@ -2343,7 +2496,7 @@
                 s.doneNote('The tab was already closed.');
                 return;
               }
-              const closed = await ctx.tabs.close(tab);
+              const closed = await ctx.tabs.closeFromUi(tab);
               s.doneNote(closed ? `Closed ${tab.name}.` : `${tab.name} was not closed (pinned, or you cancelled).`);
             },
           },
@@ -2377,11 +2530,17 @@
         return;
       }
       const selected = selectionOffsets(s, tab);
-      if (!selected) {
-        s.bot(`${NEEDS_SELECTION} Select the text in ${tab.name} the answer goes after, into or over, then ask again.`);
+      let scope = selected ? scopeOf(s, tab, selected) : emptyScope(s, tab);
+      if (!scope && intent.wholeFile) {
+        scope = wholeScope(s, tab);
+        if (!scope) {
+          return;
+        }
+      }
+      if (!scope) {
+        s.bot(`${NEEDS_SELECTION} Select the text in ${tab.name} the answer goes after, into or over, then ask again. ${WHOLE_FILE_HINT}`);
         return;
       }
-      const scope = scopeOf(s, tab, selected);
       if (intent.followUp === 'replace-selection') {
         proposeScoped(s, scope, source, [], 'The selection is replaced by the answer.', 'Before AI: replace selection');
         return;
@@ -2436,7 +2595,9 @@
       let working: { scope: EditScope; text: string; warnings: string[]; notes: string[] } | null = null;
       for (let index = 0; index < intent.steps.length; index += 1) {
         const step = intent.steps[index];
-        const stepIntent = CodePadChatIntent.parseIntent(step, names);
+        const parsedStep = CodePadChatIntent.parseIntent(step, names);
+        // "... all of this file" in the message covers every step of it.
+        const stepIntent: CodePadChatIntent = { ...parsedStep, wholeFile: parsedStep.wholeFile || intent.wholeFile };
         s.bot(`Step ${index + 1} of ${intent.steps.length}: ${step}`);
         const sameTab = !working || stepIntent.target === null || stepIntent.target.toLowerCase() === working.scope.tab.name.toLowerCase();
         if (TEXT_STEPS.has(stepIntent.action) && sameTab) {
@@ -2494,6 +2655,20 @@
     get: (id: string) => registry.get(id),
     list: () => [...registry.values()],
     reset,
+    kit: Object.freeze({
+      proposeEdit: (s: CodePadChatServices, tab: CodePadTextTab, fullBefore: string, proposed: string, warnings: string[], summary?: string, label?: string) =>
+        proposeEdit(s, tab, fullBefore, proposed, warnings, summary, label),
+      proposeInsert: (s: CodePadChatServices, answer: string, warnings: string[], options?: AnswerOptions) => proposeInsert(s, answer, warnings, options),
+      answerWithWeb,
+      proposeNewFile,
+      computeEdit,
+      sizing: sizingFor,
+      selectionOffsets,
+      cleanName,
+      joinPath,
+      trashPath,
+      refreshExplorer,
+    }),
   });
 
   [
@@ -2505,6 +2680,7 @@
     findDuplicates,
     multiStep,
     followUp,
+    webAnswer,
     createFile,
     extractToFile,
     appendText,

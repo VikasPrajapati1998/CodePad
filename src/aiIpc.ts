@@ -22,6 +22,7 @@ import * as path from 'path';
 import { BrowserWindow, dialog, safeStorage } from 'electron';
 import type { IpcMainInvokeEvent, MessageBoxOptions, OpenDialogOptions, WebContents } from 'electron';
 import { createModelManager } from './modelDownloader';
+import { BUILTIN_MODEL_KEY, MODEL_CATALOG } from './modelCatalog';
 import type { ModelLog, ModelStatus } from './modelDownloader';
 import { createEngine } from './aiEngine';
 import type { ChatOutcome, Engine, EngineProgress, EngineState, RewriteOutcome, SummaryOutcome } from './aiEngine';
@@ -204,6 +205,8 @@ interface ChatRequestData {
   fileText?: string;
   history: ChatTurn[];
   output: ChatOutput;
+  /** Web sources block from shared/webContext.ts (untrusted data; the prompt says so). */
+  webContext?: string;
 }
 
 /** What a summary job runs on: the built-in engine, a local GGUF model or a remote provider. */
@@ -293,6 +296,8 @@ const MAX_CHAT_INSTRUCTION_CHARS = 2000;
 const MAX_CHAT_FILE_CHARS = 60000;
 const MAX_CHAT_HISTORY = 8;
 const MAX_CHAT_TURN_CHARS = 4000;
+/** Same limit as the worker's (aiWorker.ts) and CpAiChatRequest.webContext. */
+const MAX_CHAT_WEB_CHARS = 24000;
 const CHAT_OUTPUTS = new Set<string>(['answer', 'file', 'write']);
 const LOCAL_CHAT_LIMITS: chat.ChatLimits = { maxFileChars: 4500, maxHistoryChars: 1200, maxTokens: 1024 };
 const REMOTE_CHAT_CHARS_PER_TOKEN = 2;
@@ -419,13 +424,17 @@ function validateChatRequest(raw: unknown, userStore: AiIpcOptions['userStore'])
     !CHAT_OUTPUTS.has(raw.output) ||
     (raw.fileName !== undefined && !isShortText(raw.fileName, MAX_NAME_CHARS)) ||
     (raw.fileText !== undefined && typeof raw.fileText !== 'string') ||
+    (raw.webContext !== undefined && typeof raw.webContext !== 'string') ||
     (raw.history !== undefined && !Array.isArray(raw.history))
   ) {
     return invalid;
   }
+  if (typeof raw.webContext === 'string' && raw.webContext.length > MAX_CHAT_WEB_CHARS) {
+    return { ok: false, code: 'tooLarge', message: `The web sources are too long for Bob (limit ${MAX_CHAT_WEB_CHARS} characters).` };
+  }
   const instruction = raw.instruction.trim();
   if (instruction === '') {
-    return { ok: false, code: 'empty', message: 'Type what you want the assistant to do.' };
+    return { ok: false, code: 'empty', message: 'Type what you want Bob to do.' };
   }
   const rawHistory: unknown[] = Array.isArray(raw.history) ? raw.history : [];
   if (instruction.length > MAX_CHAT_INSTRUCTION_CHARS || rawHistory.length > MAX_CHAT_HISTORY) {
@@ -442,7 +451,7 @@ function validateChatRequest(raw: unknown, userStore: AiIpcOptions['userStore'])
     history.push({ role: turn.role, content: turn.content });
   }
   if (typeof raw.fileText === 'string' && raw.fileText.length > MAX_CHAT_FILE_CHARS) {
-    return { ok: false, code: 'tooLarge', message: `The file is too large for the assistant (limit ${MAX_CHAT_FILE_CHARS} characters).` };
+    return { ok: false, code: 'tooLarge', message: `The file is too large for Bob (limit ${MAX_CHAT_FILE_CHARS} characters).` };
   }
   const data: ChatRequestData = { instruction, history, output: raw.output === 'file' || raw.output === 'write' ? raw.output : 'answer' };
   if (typeof raw.fileName === 'string') {
@@ -453,6 +462,9 @@ function validateChatRequest(raw: unknown, userStore: AiIpcOptions['userStore'])
   }
   if (typeof raw.fileText === 'string' && raw.fileText !== '') {
     data.fileText = raw.fileText;
+  }
+  if (typeof raw.webContext === 'string' && raw.webContext.trim() !== '') {
+    data.webContext = raw.webContext;
   }
   return data;
 }
@@ -525,11 +537,12 @@ async function checkModelFile(file: string): Promise<number> {
  * @returns Hooks main calls on settings changes, window close and quit.
  */
 export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userDataDir, appVersion, userStore, log }: AiIpcOptions): AiService {
-  const manager = createModelManager({ modelsDir: path.join(userDataDir, 'models'), appVersion, log });
+  const manager = createModelManager({ modelsDir: path.join(userDataDir, 'models'), appVersion, modelKey: BUILTIN_MODEL_KEY, log });
   const engine = createEngine({
     workerPath: path.join(__dirname, 'aiWorker.js'),
     getModel: () => manager.resolve(),
     getSettings,
+    family: MODEL_CATALOG[BUILTIN_MODEL_KEY].family,
     log,
   });
   const cache = createSummaryCache({ userStore });
@@ -553,6 +566,8 @@ export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userData
   let probe: Promise<ProbeResult> | null = null;
   let previous = getSettings();
   let modelState: ModelStatus['state'] | null = null;
+  /** The built-in model's diagnostic ran in this session. */
+  let selfTested = false;
 
   const emit = (event: AiEvent): void => broadcast(EVENT_CHANNEL, event);
   /** The running text job of the window that sent an IPC call, or null (another window's job is never touched). */
@@ -616,14 +631,31 @@ export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userData
       });
   }
 
-  /** Loads the model in the background when it is installed and AI is on. */
+  /** Asks the built-in model one short question once per session; a failure shows in the engine state, nothing is blocked. */
+  async function runSelfTest(): Promise<void> {
+    if (selfTested || textJob || engine.state().state !== 'ready') {
+      return;
+    }
+    selfTested = true;
+    const result = await engine.selfTest();
+    if (!result.ok) {
+      log.warn('The built-in AI model failed its self-test.');
+    }
+  }
+
+  /** Loads the model in the background when it is installed and AI is on, then runs its diagnostic. */
   function preloadEngine(): void {
     if (getSettings()['ai.enabled'] === false) {
       return;
     }
     manager
       .resolve()
-      .then((model) => (model ? engine.preload() : undefined))
+      .then(async (model) => {
+        if (model) {
+          await engine.preload();
+          await runSelfTest();
+        }
+      })
       .catch(() => {
         // No usable model yet: the engine loads on first use instead.
       });
@@ -753,6 +785,7 @@ export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userData
       workerPath: path.join(__dirname, 'aiWorker.js'),
       getModel: async () => model,
       getSettings,
+      family: 'qwen3',
       log,
     });
     localEngine = second;
@@ -881,7 +914,15 @@ export function registerAiIpc({ handle, broadcast, sendTo, getSettings, userData
 
   function chatRunner(job: TextJobState, params: ChatParams): TargetRunner<ChatOutcome> {
     const { signal } = job.controller;
-    const common = { instruction: params.instruction, fileName: params.fileName, fileText: params.fileText, history: params.history, output: params.output, hint: params.hint };
+    const common = {
+      instruction: params.instruction,
+      fileName: params.fileName,
+      fileText: params.fileText,
+      history: params.history,
+      output: params.output,
+      hint: params.hint,
+      webContext: params.webContext,
+    };
     return {
       onEngine: (target) =>
         target.chat(

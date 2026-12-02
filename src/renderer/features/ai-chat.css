@@ -1,4 +1,4 @@
-/* AI chat assistant: floating icon, draggable/resizable pop-up, transcript and proposal cards. */
+/* Bob, the AI chat assistant: floating icon, draggable/resizable pop-up, transcript and proposal cards. */
 
 .cp-chat-fab {
   position: fixed;
@@ -149,7 +149,7 @@
 .cp-chat-card.done { border-color: var(--border); opacity: 0.75; }
 .cp-chat-card-title { font-weight: 600; }
 .cp-chat-note { color: var(--fg-dim); font-size: 12px; overflow-wrap: anywhere; }
-.cp-chat-card-actions { display: flex; gap: 8px; }
+.cp-chat-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .cp-chat-rating { display: flex; align-items: center; gap: 6px; }
 .cp-chat-rate { padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-tab); cursor: pointer; }
 .cp-chat-rate:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent); }
@@ -165,10 +165,65 @@
 .cp-chat-diff-line.added { background: rgba(70, 180, 90, 0.22); }
 .cp-chat-diff-line.more { color: var(--fg-dim); font-style: italic; }
 
-.cp-chat-composer { display: flex; align-items: flex-end; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
+.cp-chat-composer { position: relative; display: flex; align-items: flex-end; gap: 6px; padding: 8px; border-top: 1px solid var(--border); }
+
+/* '/' and '@' suggestions: open above the composer, inside the pop-up (max-height is set from the room there). */
+.cp-chat-ac { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 2px); z-index: 4; overflow-y: auto; background: var(--bg-tab); border: 1px solid var(--accent); border-radius: 4px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
+.cp-chat-ac[hidden] { display: none; }
+.cp-chat-ac-item { display: flex; align-items: baseline; gap: 8px; padding: 3px 8px; cursor: pointer; white-space: nowrap; }
+.cp-chat-ac-item.active, .cp-chat-ac-item:hover { background: var(--bg-hover); }
+.cp-chat-ac-item.active { outline: 1px solid var(--accent); outline-offset: -1px; }
+.cp-chat-ac-label { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
+.cp-chat-ac-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-dim); font-size: 11px; }
+
+/* Resolved '@' references under the user's message, and the /help card. */
+.cp-chat-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.cp-chat-ref { padding: 0 6px; border: 1px solid rgba(255, 255, 255, 0.6); border-radius: 8px; font-size: 11px; overflow-wrap: anywhere; }
+.cp-chat-quickstart { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cp-chat-help { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow: auto; }
+.cp-chat-help-item { display: flex; flex-direction: column; gap: 2px; }
+.cp-chat-help-usage { font: 12px/1.4 Consolas, 'Courier New', monospace; overflow-wrap: anywhere; }
+.cp-chat-help-examples { display: flex; flex-wrap: wrap; gap: 4px; }
+.cp-chat-help-group { margin-top: 4px; font-weight: 600; border-bottom: 1px solid var(--border); }
+
+/* /list: one row per entry with an Open / List button. */
+.cp-chat-list { display: flex; flex-direction: column; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-side); }
+.cp-chat-list-row { display: flex; align-items: center; gap: 8px; padding: 1px 6px; }
+.cp-chat-list-row:hover { background: var(--bg-hover); }
+.cp-chat-list-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.6 Consolas, 'Courier New', monospace; }
+.cp-chat-list-btn { flex: none; font-size: 11px; padding: 0 8px; }
 .cp-chat-input { flex: 1; min-width: 0; resize: none; font: inherit; }
 .cp-chat-composer [hidden] { display: none; }
 .cp-chat-warn { padding: 4px 8px; border: 1px solid #f0c674; border-radius: 4px; color: #f0c674; font-size: 12px; overflow-wrap: anywhere; }
 .cp-chat-answer { padding: 6px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-side); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 260px; overflow: auto; }
 .cp-chat-card.applied { border-color: #4caf50; }
 .cp-chat-card.discarded { opacity: 0.55; }
+
+/* Web sources card (features/ai-chat-web.ts): one row per source. */
+.cp-chat-web-list { display: flex; flex-direction: column; gap: 4px; }
+.cp-chat-web-source { display: flex; flex-direction: column; gap: 1px; }
+.cp-chat-web-head { overflow-wrap: anywhere; }
+
+.cp-chat-hbtn.icon { display: inline-flex; align-items: center; justify-content: center; padding: 0 4px; }
+.cp-chat-history {
+  position: absolute;
+  top: 38px;
+  right: 8px;
+  left: 8px;
+  z-index: 5;
+  max-height: 60%;
+  overflow-y: auto;
+  background: var(--bg-side);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.cp-chat-history-empty { padding: 10px 12px; font-size: 12px; opacity: 0.8; }
+.cp-chat-history-row { display: flex; align-items: center; gap: 4px; padding: 2px 4px; border-bottom: 1px solid var(--border); }
+.cp-chat-history-row.current { background: var(--bg-hover); }
+.cp-chat-history-open { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 4px 6px; border: none; background: transparent; color: var(--fg); text-align: left; cursor: pointer; border-radius: 3px; }
+.cp-chat-history-open:hover { background: var(--bg-hover); }
+.cp-chat-history-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.cp-chat-history-date { font-size: 10px; opacity: 0.7; }
+.cp-chat-saved-title { font-weight: 600; margin-bottom: 2px; }
+.cp-chat-saved-text { white-space: pre-wrap; overflow-wrap: anywhere; }

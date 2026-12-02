@@ -80,7 +80,7 @@ interface Sections {
 }
 
 export const PIPELINE_VERSION = 1;
-const MODEL_LABEL = 'Qwen3-0.6B';
+const MODEL_LABEL = 'Qwen3.5-0.8B';
 const STYLES = new Set<string>(['both', 'paragraph', 'bullets']);
 const PROMPT_RESERVE_TOKENS = 900;
 const REDUCE_RESERVE_TOKENS = 1100;

@@ -28,7 +28,8 @@
     const def = registry.get(id);
     const entry = table.get(id);
     if (entry && entry.menu) {
-      return lastSegment(entry.menu);
+      // "AI Writing: Rewrite..." keeps the word AI in the palette for the AI sub-menus.
+      return entry.menu.startsWith('AI/') ? `AI ${lastSegment(entry.menu)}` : lastSegment(entry.menu);
     }
     return (def && def.category) || id.split('.')[0].replace(/^./, (c) => c.toUpperCase());
   }

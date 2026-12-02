@@ -267,7 +267,7 @@
           'AI features',
           [
             'CodePad can suggest text and summarize documents with a small AI model that runs on this computer. ' +
-              'It needs to be downloaded once (523 MB) and then works offline.',
+              'It needs to be downloaded once (812 MB) and then works offline.',
             PRIVACY,
           ],
           ['Download now', 'Continue without AI'],
@@ -377,7 +377,7 @@
       }
       const answer = await ask(
         'Delete AI model',
-        ['Delete the AI model (523 MB)? AI features stop until you download it again.'],
+        ['Delete the AI model (812 MB)? AI features stop until you download it again.'],
         ['Delete', 'Cancel'],
       );
       if (answer === 0) {
