@@ -95,6 +95,15 @@ test('finding duplicate paragraphs', () => {
   assert.equal(parse('are there repeated sentences in this file').action, 'find-duplicates');
 });
 
+test('current date and time questions', () => {
+  for (const phrase of ['what time is it', "What's today's date?", 'what is the current date and time', 'please tell me the time now', 'what day is it today?', 'current time']) {
+    assert.equal(parse(phrase).action, 'current-datetime', phrase);
+  }
+  for (const phrase of ['what time is it in Tokyo', 'what is the time complexity of quicksort', 'what is the date format in this file']) {
+    assert.notEqual(parse(phrase).action, 'current-datetime', phrase);
+  }
+});
+
 test('folders: create and move', () => {
   const folder = parse('create a folder called drafts');
   assert.equal(folder.action, 'create-folder');

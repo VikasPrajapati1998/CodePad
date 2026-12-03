@@ -119,7 +119,7 @@
     'ai.unloadAfterMinutes': int(10, 0, 240),
     'ai.multiline': bool(false),
     'ai.summaryStyle': choice('both', ['both', 'paragraph', 'bullets', 'auto']),
-    'ai.chatScope': choice('visible', ['visible', 'all']),
+    'ai.chatScope': choice('visible', ['selection', 'visible', 'all']),
     'ai.learning': bool(false),
     'ai.learning.suggest': bool(true),
     'ai.learning.chat': bool(true),

@@ -13,7 +13,15 @@
   }
 })(globalThis, () => {
   const POLITE = '(?:please\\s+|can you\\s+|could you\\s+|would you\\s+|i want you to\\s+|i would like you to\\s+|i\'d like you to\\s+|just\\s+)*';
-  const THIS_FILE = '(?:this|the|current|that|my|open|active)\\s+(?:file|tab|document|doc|text)';
+  /** A question about the current date or time of this computer, and nothing more (a place or other words after it go to the web / the model). */
+  const DATETIME = new RegExp(
+    `^${POLITE}(?:` +
+      `(?:what(?:'s|\\s+is)|tell me|show me|give me|display)\\s+(?:the\\s+)?(?:current\\s+|today'?s\\s+)?(?:date|time|day)(?:\\s*(?:and|&)\\s*(?:the\\s+)?(?:current\\s+)?(?:date|time))?(?:\\s+(?:is it|it is))?` +
+      `|(?:what|which)\\s+(?:day|date|time)\\s+is\\s+(?:it|today)` +
+      `|(?:the\\s+)?current\\s+(?:date|time)(?:\\s*(?:and|&)\\s*(?:date|time))?` +
+    `)(?:\\s+(?:now|today|right now|at the moment|currently))?[\\s?.!]*$`,
+  );
+  const THIS_FILE ='(?:this|the|current|that|my|open|active)\\s+(?:file|tab|document|doc|text)';
   const EDIT_VERBS =
     /\b(rewrite|re-write|rephrase|restructure|reformat|reword|re-order|reorder|reorganize|reorganise|shorten|condense|lengthen|expand|proofread|polish|improve|simplify|paraphrase|fix|correct|clean up|tidy|translate|capitalize|capitalise|indent|sort|dedupe|format|convert|bullet|bulleted|numbered|break|split|divide|merge|combine|elaborate)\b/;
   const EDIT_PHRASES = /\b(make (it|this|the (text|file|document)|them)\b.*\b(formal|informal|casual|concise|shorter|longer|professional|friendly|polite|clearer|simpler|bullet|technical|detailed|engaging|persuasive)|turn (it|this|the (text|file|document))\b.* into|bullet points?|in bullets|as a list|more formal|less formal|(?:remove|delete|strip|clear|erase|get rid of|drop)\b[^.]{0,40}\b(?:tags?|html|xml|markup|formatting|blank lines?|empty lines?|duplicates?|extra (?:spaces|whitespace|lines)|punctuation))\b/;
@@ -374,6 +382,11 @@
     // save: a short command, "save", "save this file", "save notes.txt"
     if (new RegExp(`^${POLITE}save\\b(?!.*\\b(?:as|into|to)\\b)`).test(lower) && lower.length <= 80 && !/\b(extract|summar|key points|results?)\b/.test(lower)) {
       return result('save-file', text, findTarget(text, openNames));
+    }
+
+    // the current date and time of this computer: a short question only ("what time is it", "what's today's date"); no AI, no web
+    if (DATETIME.test(lower)) {
+      return result('current-datetime', text, null);
     }
 
     // summary operations, the same as the AI menu: summarize the file or the selection, cancel, clear the cache

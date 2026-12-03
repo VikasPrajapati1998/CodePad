@@ -18,6 +18,7 @@ type CodePadChatAction =
   | 'clear-summary-cache'
   | 'write-content'
   | 'list-files'
+  | 'current-datetime'
   | 'duplicate-file'
   | 'append-content'
   | 'find-replace'

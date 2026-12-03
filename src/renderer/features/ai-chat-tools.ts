@@ -864,16 +864,11 @@
     });
   }
 
-  /** The 1-based line range the chat works on in 'visible' scope: the selection of this file's editor, else the lines on screen. */
+  /** The 1-based line range the chat works on in the 'visible' mode: the lines on screen in this file's editor (the whole file when it is not shown). */
   function visibleLines(s: CodePadChatServices, tab: CodePadTextTab, lineCount: number): { from: number; to: number } {
     const { editor } = s.ctx;
     if (editor.getModel() !== tab.model) {
       return { from: 1, to: lineCount };
-    }
-    const selection = editor.getSelection();
-    if (selection && !selection.isEmpty()) {
-      const endsAtLineStart = selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber;
-      return { from: selection.startLineNumber, to: Math.min(lineCount, endsAtLineStart ? selection.endLineNumber - 1 : selection.endLineNumber) };
     }
     const ranges = editor.getVisibleRanges();
     if (ranges.length === 0) {
@@ -1326,34 +1321,242 @@
     },
   };
 
-  /** Answers a question; `variant` > 0 asks for another version (Regenerate). */
-  async function runAnswer(s: CodePadChatServices, intent: CodePadChatIntent, question: string, variant: number): Promise<void> {
+  /** Rounds of condensing the notes of a long text before the final answer. */
+  const MAX_REDUCE_ROUNDS = 3;
+  /** The reply of a part that holds nothing for the question. */
+  const NOTHING_RELEVANT = /^nothing relevant\.?$/i;
+
+  /**
+   * Reads a long text for a question part by part (parts sized for the active model): each part gives short notes that
+   * help to answer, and when the notes of all parts are still too long they are condensed the same way. Resolves the
+   * notes ('' when no part held anything), or null when a part failed or was stopped (a message was already shown).
+   */
+  async function readInBatches(s: CodePadChatServices, tab: CodePadTextTab, text: string, question: string, sizing: Sizing): Promise<string | null> {
+    const planned = CodePadChunker.plan(parseDoc(tab, text), { chunkTokens: sizing.chunkTokens });
+    let parts = planned.length > 0 ? planned.map((chunk) => chunk.text) : [text];
+    // The first round reads the file's own parts: each knows its section and the outline of the whole file.
+    let places = planned.length > 0 ? planned.map((chunk) => chunk.sectionPath.join(' > ')) : [];
+    const overview = fileIndex(s, tab).outline.slice(0, MAX_BATCH_OUTLINE_CHARS);
+    let notes: string[] = [];
+    for (let round = 0; round < MAX_REDUCE_ROUNDS; round += 1) {
+      const noteCap = Math.max(200, Math.floor(sizing.chunkChars / parts.length));
+      notes = [];
+      for (let index = 0; index < parts.length; index += 1) {
+        const place = round === 0 ? (places[index] ?? '') : '';
+        s.bot(`Reading part ${index + 1} of ${parts.length}${place !== '' ? ` (${place.slice(0, 60)})` : ''}${round > 0 ? ' (condensing the notes)' : ''}...`);
+        const result = await s.runPart({
+          instruction:
+            `Question: ${question}\n\nThis is part ${index + 1} of ${parts.length} of ${round > 0 ? 'the notes taken from ' : ''}the file "${tab.name}".${place !== '' ? ` It is in the section: ${place}.` : ''} ` +
+            'Using only this part, write short notes (bullet points) with the facts that help to answer the question. If nothing here helps, reply exactly: nothing relevant.' +
+            (round === 0 && overview !== '' ? `\n\nOutline of the whole file (context only, not text to take notes from):\n${overview}` : ''),
+          tab: null,
+          text: parts[index],
+          output: 'answer',
+        });
+        if (!result) {
+          return null;
+        }
+        const note = result.text.trim();
+        if (note !== '' && !NOTHING_RELEVANT.test(note)) {
+          notes.push(note.slice(0, noteCap));
+        }
+      }
+      const joined = notes.join('\n\n');
+      if (joined.length <= sizing.chunkChars || round === MAX_REDUCE_ROUNDS - 1) {
+        return joined.slice(0, sizing.chunkChars);
+      }
+      // Group the notes into parts that fit one request, then condense them again.
+      parts = [];
+      places = [];
+      let group = '';
+      for (const note of notes) {
+        if (group !== '' && group.length + note.length + 2 > sizing.chunkChars) {
+          parts.push(group);
+          group = '';
+        }
+        group = group === '' ? note : `${group}\n\n${note}`;
+      }
+      parts.push(group);
+    }
+    return notes.join('\n\n').slice(0, sizing.chunkChars);
+  }
+
+  /** What an answer reads: the text (undefined = the whole tab as it is) and a note for the model when it is a set of notes. */
+  interface AnswerSource {
+    text: string | undefined;
+    note: string;
+  }
+
+  /** Size of one page of the table of contents (tokens): pages end at headings and paragraph ends, never mid-sentence unless a paragraph is longer. */
+  const PAGE_TOKENS = 400;
+  /** Longest outline given to each part of a batch read. */
+  const MAX_BATCH_OUTLINE_CHARS = 800;
+
+  /** The table of contents of a text tab: its pages and a list of them. Kept in memory only (never saved, never written into the file). */
+  interface FileIndex {
+    /** Hash of the text it was built from; a different text means a rebuild. */
+    version: string;
+    pages: CodePadChunk[];
+    /** The heading outline, or one line per page (its first line) for a file without headings. */
+    outline: string;
+    lines: number;
+    chars: number;
+  }
+
+  const fileIndexes = new WeakMap<CodePadTextTab, FileIndex>();
+
+  function fileIndex(s: CodePadChatServices, tab: CodePadTextTab): FileIndex {
+    const full = s.lfText(tab);
+    const version = CodePadDocModel.hash(full);
+    const cached = fileIndexes.get(tab);
+    if (cached && cached.version === version) {
+      return cached;
+    }
+    const doc = parseDoc(tab, full);
+    const pages = CodePadChunker.plan(doc, { chunkTokens: PAGE_TOKENS, overlapChars: 0 });
+    const headings = CodePadDocModel.outline(doc);
+    const built: FileIndex = {
+      version,
+      pages,
+      outline: headings !== '' ? headings : pages.map((page, number) => `Page ${number + 1}: ${firstWords(page.text.trim().split('\n')[0] ?? '', 8)}`).join('\n'),
+      lines: full.split('\n').length,
+      chars: full.length,
+    };
+    fileIndexes.set(tab, built);
+    return built;
+  }
+
+  /** Part of the free room that the table of contents takes; the previous and next page share the rest. */
+  const OVERVIEW_SHARE = 0.25;
+  const BEFORE_SHARE = 0.55;
+  /** Room for the labels of a focused text, and the least context worth sending. */
+  const LABEL_CHARS = 200;
+  const MIN_CONTEXT_CHARS = 300;
+
+  /** A text cut out of a larger one, without the broken line at its cut end ('start' = the beginning was cut, 'end' = the end). */
+  function wholeLines(text: string, cut: 'start' | 'end'): string {
+    if (cut === 'start') {
+      const at = text.indexOf('\n');
+      return at >= 0 && at < text.length - 1 ? text.slice(at + 1) : text;
+    }
+    const at = text.lastIndexOf('\n');
+    return at > 0 ? text.slice(0, at + 1) : text;
+  }
+
+  /**
+   * An answer source for a focus (the selected content or the visible page) that also carries what the model needs to
+   * understand it: an overview of the complete file (size and outline), and the text just before and just after the
+   * focus, as much as the active model takes. The focus is labelled, and the model is told to answer about it.
+   */
+  async function focusedSource(s: CodePadChatServices, tab: CodePadTextTab, full: string, range: { start: number; end: number }, label: string): Promise<AnswerSource> {
+    const focus = full.slice(range.start, range.end);
+    const room = Math.floor((await chatLimits(s)).maxFileChars * 0.9) - focus.length - LABEL_CHARS;
+    if (room < MIN_CONTEXT_CHARS) {
+      return { text: focus, note: '' };
+    }
+    const index = fileIndex(s, tab);
+    const { pages } = index;
+    // The pages the focus covers, and the page before and the page after them as context.
+    const pageAt = (offset: number): number => {
+      const found = pages.findIndex((page) => offset < page.end);
+      return found < 0 ? pages.length - 1 : found;
+    };
+    const first = pages.length > 0 ? pageAt(range.start) : 0;
+    const last = pages.length > 0 ? pageAt(Math.max(range.start, range.end - 1)) : 0;
+    const contextStart = pages.length > 0 ? pages[Math.max(0, first - 1)].start : range.start;
+    const contextEnd = pages.length > 0 ? pages[Math.min(pages.length - 1, last + 1)].end : range.end;
+    const section = pages.length > 0 ? pages[first].sectionPath.join(' > ') : '';
+    const position = `${tab.name}: ${index.lines} lines, ${index.chars} characters, ${pages.length} pages. The focus is on page ${first + 1}${last > first ? ` to ${last + 1}` : ''}${section !== '' ? ` (section: ${section})` : ''}.`;
+    const overview = `${position}\n${index.outline}`.slice(0, Math.max(position.length, Math.floor(room * OVERVIEW_SHARE)));
+    const remaining = room - overview.length;
+    const beforeAvailable = range.start - contextStart;
+    const afterAvailable = contextEnd - range.end;
+    const takeBefore = Math.min(beforeAvailable, Math.max(Math.floor(remaining * BEFORE_SHARE), remaining - afterAvailable));
+    const takeAfter = Math.min(afterAvailable, remaining - takeBefore);
+    const beforeRaw = full.slice(range.start - takeBefore, range.start);
+    const afterRaw = full.slice(range.end, range.end + takeAfter);
+    const before = takeBefore < beforeAvailable ? wholeLines(beforeRaw, 'start') : beforeRaw;
+    const after = takeAfter < afterAvailable ? wholeLines(afterRaw, 'end') : afterRaw;
+    if (before === '' && after === '') {
+      return { text: focus, note: '' };
+    }
+    const parts = [
+      `[TABLE OF CONTENTS OF THE WHOLE FILE]\n${overview}`,
+      before === '' ? '' : `[PREVIOUS PAGE, BEFORE THE FOCUS]\n${before}`,
+      `[FOCUS: ${label}]\n${focus}`,
+      after === '' ? '' : `[NEXT PAGE, AFTER THE FOCUS]\n${after}`,
+    ];
+    return {
+      text: parts.filter((part) => part !== '').join('\n\n'),
+      note: `\n\n(The text below has labelled parts. Answer about the part marked FOCUS, which is ${label}. Use the table of contents and the previous and next page only to understand it better.)`,
+    };
+  }
+
+  /**
+   * The text an answer is based on, by the reading mode: 'selection' = only the selected text (asks for one when there is
+   * none), 'visible' = the lines on screen, 'all' = the whole file. A text longer than one request (selection or whole
+   * file) is read in batches. A large file is only ever read through its loaded window, so it counts as 'visible'.
+   * Resolves null when nothing can be answered (a message was already shown).
+   */
+  async function answerSource(s: CodePadChatServices, tab: CodePadTextTab, question: string): Promise<AnswerSource | null> {
+    const mode = s.scope() === 'all' && s.ctx.large.isLarge(tab) ? 'visible' : s.scope();
+    const sizing = await sizingFor(s);
+    const full = s.lfText(tab);
+    let text: string;
+    let what: string;
+    if (mode === 'selection') {
+      const range = selectionOffsets(s, tab);
+      if (!range) {
+        s.bot('Reading mode is "Selected content", but nothing is selected in the editor. Select the text you mean, or switch the mode in the chat header to "Visible page" or "Whole file".');
+        return null;
+      }
+      text = full.slice(range.start, range.end);
+      what = `the selected text of ${tab.name}`;
+      if (text.length <= sizing.chunkChars) {
+        return focusedSource(s, tab, full, range, 'the selected content');
+      }
+    } else if (mode === 'visible') {
+      const lines = full.split(/(?<=\n)/);
+      const { from, to } = visibleLines(s, tab, lines.length);
+      const start = lines.slice(0, from - 1).join('').length;
+      const visible = lines.slice(from - 1, to).join('');
+      if (visible.length >= full.length) {
+        return { text: undefined, note: '' };
+      }
+      return focusedSource(s, tab, full, { start, end: start + Math.min(visible.length, sizing.chunkChars) }, 'the visible page');
+    } else {
+      text = full;
+      what = tab.name;
+      if (text.length <= sizing.chunkChars) {
+        return { text: undefined, note: '' };
+      }
+    }
+    s.bot(`${what} is long, so I read it part by part first.`);
+    const notes = await readInBatches(s, tab, text, question, sizing);
+    if (notes === null) {
+      return null;
+    }
+    if (notes === '') {
+      s.bot(`I read every part of ${what} and found nothing that relates to your question.`);
+      return null;
+    }
+    return { text: notes, note: `\n\n(The text below is not the file itself: it is the notes collected from every part of ${what}. Answer from these notes.)` };
+  }
+
+  /** Answers a question; `variant` > 0 asks for another version (Regenerate, which reuses the text read the first time). */
+  async function runAnswer(s: CodePadChatServices, intent: CodePadChatIntent, question: string, variant: number, prepared?: AnswerSource): Promise<void> {
     const { aborted, tab } = s.contextTab(intent);
     if (aborted) {
       return;
     }
-    // The selection is read when there is one. Otherwise, in 'visible' scope a long file is read from the part the user
-    // sees; the whole file only in 'whole file' scope.
-    let seen = tab ? selectedText(s, tab) : undefined;
-    // A large file is only ever read through its loaded window, so its scope is always 'visible'.
-    if (tab && (s.scope() === 'visible' || s.ctx.large.isLarge(tab))) {
-      const cap = (await sizingFor(s)).chunkChars;
-      if (seen !== undefined) {
-        seen = seen.slice(0, cap);
-      } else {
-        const full = s.lfText(tab);
-        const lines = full.split(/(?<=\n)/);
-        const { from, to } = visibleLines(s, tab, lines.length);
-        const visible = lines.slice(from - 1, to).join('');
-        if (visible.length < full.length) {
-          seen = visible.slice(0, cap);
-        }
-      }
+    const source = prepared ?? (tab ? await answerSource(s, tab, intent.instruction) : { text: undefined, note: '' });
+    if (source === null) {
+      return;
     }
     await s.runAi({
-      instruction: variant > 0 ? `${intent.instruction}${VARIANT_NOTE}` : intent.instruction,
+      instruction: `${intent.instruction}${source.note}${variant > 0 ? VARIANT_NOTE : ''}`,
       tab,
-      ...(seen !== undefined ? { text: seen } : {}),
+      ...(source.text !== undefined ? { text: source.text } : {}),
       output: 'answer',
       withHistory: true,
       onDone: (raw, warnings) => {
@@ -1366,7 +1569,7 @@
           s.bot('The model only repeated your message. Ask again with more detail, for example the topic or the file you mean.');
           return;
         }
-        proposeInsert(s, text, warnings, { regenerate: () => runAnswer(s, intent, question, variant + 1), prompt: intent.instruction });
+        proposeInsert(s, text, warnings, { regenerate: () => runAnswer(s, intent, question, variant + 1, source), prompt: intent.instruction });
         s.remember(question, text);
       },
     });
@@ -2437,6 +2640,21 @@
     },
   };
 
+  /** Bob's clock: answers "what time is it" from this computer's clock and time zone (no AI, no web). */
+  const currentDatetime: CodePadChatTool = {
+    id: 'current-datetime',
+    title: 'Date and time',
+    description: 'Tell the current date and time of this computer',
+    example: 'What is the current date and time?',
+    needsAi: false,
+    execute(_request, s) {
+      const now = new Date();
+      const date = new Intl.DateTimeFormat(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }).format(now);
+      const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' }).format(now);
+      s.bot(`It is ${time} on ${date} (time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}).`);
+    },
+  };
+
   const openFile: CodePadChatTool = {
     id: 'open-file',
     title: 'Open',
@@ -2700,6 +2918,7 @@
     saveFile,
     readFile,
     listFiles,
+    currentDatetime,
     openFile,
     closeFile,
     answer,

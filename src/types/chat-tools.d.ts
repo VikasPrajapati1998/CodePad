@@ -69,8 +69,8 @@ interface CodePadChatServices {
   runAi(options: CodePadChatAiOptions): Promise<void>;
   /** One request in a series: resolves the answer, or null when it failed or was cancelled (a message was already shown). */
   runPart(options: Omit<CodePadChatAiOptions, 'onDone' | 'onFail'>): Promise<{ text: string; warnings: string[] } | null>;
-  /** The chat's reading scope setting (answers, analysis): only the part of a long file the user sees, or all of it. Edits never use it: they work on the selection. */
-  scope(): 'visible' | 'all';
+  /** The chat's reading mode (the `ai.chatScope` setting): 'selection' = only the selected text, 'visible' = only the lines on screen, 'all' = the whole file (a long one in batches). Answers use it; edits never do: they work on the selection. */
+  scope(): 'selection' | 'visible' | 'all';
   /** Adds a one-time Helpful / Not helpful rating row to an answer card while personal learning is on. */
   addRating(card: HTMLElement, answer: string): void;
   /** Shows (text) or hides (null) the busy state of a web step: the Stop button and the status line; Stop calls CodePadChatWeb.stop. */

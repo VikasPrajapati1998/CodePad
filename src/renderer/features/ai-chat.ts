@@ -923,7 +923,10 @@
       new Promise((resolve, reject) => {
         runAi({ ...options, onDone: (text, warnings) => resolve({ text, warnings }), onFail: () => resolve(null) }).catch(reject);
       }),
-    scope: () => (app().settings.get('ai.chatScope') === 'all' ? 'all' : 'visible'),
+    scope: () => {
+      const value = app().settings.get('ai.chatScope');
+      return value === 'all' || value === 'selection' ? value : 'visible';
+    },
     addRating,
     setWebBusy: (text) => {
       setBusy(text !== null);
@@ -1116,7 +1119,7 @@
       new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: 'Environment' })] }),
       new Paragraph({ children: [new TextRun({ text: `Platform: ${ctx.app.platform}` })] }),
       new Paragraph({ children: [new TextRun({ text: `App version: ${ctx.app.version}` })] }),
-      new Paragraph({ children: [new TextRun({ text: `Chat reading scope: ${services.scope() === 'all' ? 'whole file' : 'visible part'}` })] }),
+      new Paragraph({ children: [new TextRun({ text: `Chat reading scope: ${SCOPE_LABELS.find(([value]) => value === services.scope())?.[1] ?? services.scope()}` })] }),
       new Paragraph({ children: [new TextRun({ text: `Messages: ${chatLog.length}` })] }),
       new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun({ text: 'Conversation' })] }),
     ];
@@ -1408,12 +1411,19 @@
     return icon;
   }
 
-  /** The reading scope of the header: the visible part of a long file or all of it (the `ai.chatScope` setting). Edits always work on the selection. */
+  /** The three reading modes of the chat (the `ai.chatScope` setting) with the names shown to the user. */
+  const SCOPE_LABELS: ReadonlyArray<readonly [string, string]> = [
+    ['selection', 'Selected content'],
+    ['visible', 'Visible page'],
+    ['all', 'Whole file'],
+  ];
+
+  /** The reading mode of the header: the selected content, the visible page or the whole file. Edits always work on the selection. */
   function buildScopeSelect(): HTMLElement {
     const select = el('select', 'cp-chat-scope');
-    select.title = 'Reading scope: what the chat reads of a long file for answers and analysis when nothing is selected. Edits only ever change the selected text.';
-    select.setAttribute('aria-label', 'Reading scope');
-    [['visible', 'Visible part'], ['all', 'Whole file']].forEach(([value, label]) => {
+    select.title = 'Reading mode: what the chat reads for answers. Selected content = only the selected text; Visible page = only the lines on screen; Whole file = everything (a long file is read part by part). Edits only ever change the selected text.';
+    select.setAttribute('aria-label', 'Reading mode');
+    SCOPE_LABELS.forEach(([value, label]) => {
       const option = el('option', undefined, label);
       option.value = value;
       select.appendChild(option);
@@ -1460,7 +1470,7 @@
     return button;
   }
 
-  type HeaderIcon = 'plus' | 'trash' | 'save' | 'download' | 'menu';
+  type HeaderIcon = 'plus' | 'trash' | 'save' | 'download' | 'menu' | 'send';
 
   /** Stroke paths (24x24) of the header icons. */
   const HEADER_ICONS: Readonly<Record<HeaderIcon, readonly string[]>> = {
@@ -1469,6 +1479,7 @@
     save: ['M5 3h11l3 3v15H5z', 'M8 3v6h8V3', 'M8 21v-7h8v7'],
     download: ['M12 4v11', 'M7 11l5 5 5-5', 'M5 20h14'],
     menu: ['M4 6h16', 'M4 12h16', 'M4 18h16'],
+    send: ['M3 4l19 8-19 8 4-8z'],
   };
 
   /** A header button drawn as an icon (it takes the colour of the text), with a tooltip and an accessible name. */
@@ -1483,7 +1494,8 @@
     svg.setAttribute('width', '16');
     svg.setAttribute('height', '16');
     svg.setAttribute('aria-hidden', 'true');
-    svg.setAttribute('fill', 'none');
+    // The send plane is a solid shape like Telegram's; the other icons are strokes.
+    svg.setAttribute('fill', name === 'send' ? 'currentColor' : 'none');
     svg.setAttribute('stroke', 'currentColor');
     svg.setAttribute('stroke-width', '2');
     svg.setAttribute('stroke-linecap', 'round');
@@ -1632,11 +1644,10 @@
         send().catch(() => undefined);
       }
     });
-    sendButton = el('button', 'cp-button primary', 'Send');
-    sendButton.type = 'button';
-    sendButton.addEventListener('click', () => {
+    sendButton = iconButton('send', 'Send (Enter)', () => {
       send().catch(() => undefined);
     });
+    sendButton.className = 'cp-button primary cp-chat-send';
     stopButton = el('button', 'cp-button', 'Stop');
     stopButton.type = 'button';
     stopButton.hidden = true;
@@ -1659,39 +1670,18 @@
     return box;
   }
 
-  /** The first message: what the assistant can do, with example prompts that fill the input. */
+  /** The first message: one line that points to /help for the commands, references and everything else. */
   function welcome(): void {
-    const node = addMessage(
-      'bot',
-      "Hi, I'm Bob. Tell me in plain words what to do with your files. I can read, summarize and analyze in both modes. I change text only in Edit Mode, only the selected text (or an empty file), and only after you press Apply (an answer card's Insert button also works at the cursor without a selection). " +
-        'Type @ to pick an open tab or a file of the opened folder, and / at the start of a message for a command such as /copy, /merge, /compare or /help. ' +
-        'For questions about the world or recent news I can search the web: it is off by default, I ask before I go online, and I show my sources (/web, /search and /read work too). I can (click one to try it):',
-      false,
-    );
+    const node = addMessage('bot', "Hi, I'm Bob. Ask me about your files in plain words. For commands, @ references and more, type /help.", false);
     const quick = el('div', 'cp-chat-quickstart');
-    const helpButton = el('button', 'cp-button', '/help - list the commands');
+    const helpButton = el('button', 'cp-button', '/help');
     helpButton.type = 'button';
+    helpButton.title = 'Show the commands and what Bob can do';
     helpButton.addEventListener('click', () => {
       submit('/help').catch(() => undefined);
     });
-    const refButton = el('button', 'cp-button', '@ - reference a file');
-    refButton.type = 'button';
-    refButton.title = 'Type @ in the message box and pick a file';
-    refButton.addEventListener('click', () => {
-      fillInput('@');
-      need(input).dispatchEvent(new Event('input'));
-    });
-    quick.append(helpButton, refButton);
+    quick.appendChild(helpButton);
     node.appendChild(quick);
-    const list = el('div', 'cp-chat-examples');
-    window.CodePadChatTools.list().forEach((tool) => {
-      const chip = el('button', 'cp-chat-example', tool.description);
-      chip.type = 'button';
-      chip.title = tool.example;
-      chip.addEventListener('click', () => fillInput(tool.example));
-      list.appendChild(chip);
-    });
-    node.appendChild(list);
   }
 
   function onWindowResize(): void {
