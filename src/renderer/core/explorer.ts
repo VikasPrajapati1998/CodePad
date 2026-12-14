@@ -750,7 +750,8 @@
       if (node.isDir) {
         void serial(() => setOpen(node, !expanded.has(nodeKey)));
       } else {
-        void deps.openPath(node.path);
+        // Opening a tab moves focus to the editor; give it back so Delete, F2 and Ctrl+C/X/V keep working on the tree.
+        void deps.openPath(node.path).then(() => tree.focus());
       }
     });
 

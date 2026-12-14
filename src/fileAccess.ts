@@ -5,6 +5,7 @@ import type { FileHandle } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { errorCode, isErrnoCode } from './errorUtils';
+import { imageDataUrl, localImageReference, MAX_MD_IMAGE_BYTES, MD_IMAGE_MIME } from './mdImage';
 import * as textCodec from './textCodec';
 
 /** Text files up to this size are read whole by `readTextFile`; bigger ones open through the large-file reader. */
@@ -23,6 +24,15 @@ const BINARY_READ_LIMITS: Record<string, number> = {
   '.csv': 50 * MB,
   '.tsv': 50 * MB,
   '.pdf': 100 * MB,
+  '.png': 50 * MB,
+  '.jpg': 50 * MB,
+  '.jpeg': 50 * MB,
+  '.gif': 50 * MB,
+  '.webp': 50 * MB,
+  '.bmp': 50 * MB,
+  '.ico': 50 * MB,
+  '.svg': 50 * MB,
+  '.avif': 50 * MB,
 };
 /** Formats the editors can write back (legacy .xls/.ods are read-only). */
 const BINARY_WRITE_EXTENSIONS = new Set(['.docx', '.xlsx', '.csv', '.tsv', '.pdf']);
@@ -539,6 +549,61 @@ async function readBinaryFileImpl(grants: Grants, p: string): Promise<CpReadBina
   };
 }
 
+/**
+ * Reads the image a Markdown file refers to, as a data: URL for its preview. The renderer sends only the markdown
+ * file's path and the reference text. The markdown file must be allowed itself; the target is resolved against its
+ * directory and is served only when it lies in that directory tree (no '..' above it) or is otherwise granted
+ * (the opened folder, an approved file). Remote and absolute references, other extensions, bytes that are not the
+ * named image type and files over the cap are refused with a fixed code.
+ */
+async function readMdImageImpl(grants: Grants, mdPath: string, reference: string): Promise<CpMdImageResult> {
+  const parsed = localImageReference(reference);
+  if (!parsed.ok) {
+    return { ok: false, code: parsed.code };
+  }
+  let mdReal: string;
+  try {
+    mdReal = await resolveAllowed(grants, mdPath);
+  } catch {
+    return { ok: false, code: 'denied' };
+  }
+  const folder = path.dirname(mdReal);
+  const candidate = path.resolve(folder, parsed.relative);
+  if (!isUsablePath(candidate)) {
+    return { ok: false, code: 'invalid' };
+  }
+  if (!isInside(folder, candidate) && !isLexicallyAllowed(grants, candidate)) {
+    return { ok: false, code: 'denied' };
+  }
+  let real: string;
+  try {
+    real = await realpathOrParent(candidate);
+  } catch (error) {
+    return { ok: false, code: errorCode(error) === 'ENOENT' ? 'missing' : 'unreadable' };
+  }
+  const inFolderTree = isInside(await fs.realpath(folder), real);
+  if (isUncPath(real) || (!inFolderTree && !(await isAllowed(grants, candidate)))) {
+    return { ok: false, code: 'denied' };
+  }
+  const ext = path.extname(real).toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(MD_IMAGE_MIME, ext)) {
+    return { ok: false, code: 'type' };
+  }
+  try {
+    const stat = await fs.stat(real);
+    if (!stat.isFile()) {
+      return { ok: false, code: 'unreadable' };
+    }
+    if (stat.size > MAX_MD_IMAGE_BYTES) {
+      return { ok: false, code: 'too-large' };
+    }
+    const image = imageDataUrl(ext, await fs.readFile(real));
+    return image ? { ok: true, dataUrl: image.dataUrl, mime: image.mime } : { ok: false, code: 'type' };
+  } catch (error) {
+    return { ok: false, code: errorCode(error) === 'ENOENT' ? 'missing' : 'unreadable' };
+  }
+}
+
 /** Writes bytes produced by an editor view; only known formats are accepted and their signature is checked. */
 async function writeBinaryFileImpl(grants: Grants, p: string, buffer: Buffer): Promise<CpFileStamp> {
   const real = await resolveAllowed(grants, p);
@@ -654,6 +719,7 @@ const readTextFile = bounded(readTextFileImpl);
 const writeTextFile = bounded(writeTextFileImpl);
 const readBinaryFile = bounded(readBinaryFileImpl);
 const writeBinaryFile = bounded(writeBinaryFileImpl);
+const readMdImage = bounded(readMdImageImpl);
 const statFile = bounded(statFileImpl);
 const hashFile = bounded(hashFileImpl);
 const readDirectory = bounded(readDirectoryImpl);
@@ -699,6 +765,8 @@ export interface AccessScope {
   writeTextFile(p: string, content: unknown, encoding?: string, options?: CpWriteOptions): Promise<CpWriteTextResult>;
   readBinaryFile(p: string): Promise<CpReadBinaryResult>;
   writeBinaryFile(p: string, buffer: Buffer): Promise<CpFileStamp>;
+  /** The image a markdown file refers to as a data: URL (see readMdImageImpl); never throws for refused references. */
+  readMdImage(mdPath: string, reference: string): Promise<CpMdImageResult>;
   statFile(p: string): Promise<CpStatResult>;
   hashFile(p: string, algo: string): Promise<CpHashResult>;
   readDirectory(p: string): Promise<CpDirEntry[]>;
@@ -722,6 +790,7 @@ function createAccessScope(): AccessScope {
       writeTextFile(grants, p, content, encoding, options),
     readBinaryFile: (p: string) => readBinaryFile(grants, p),
     writeBinaryFile: (p: string, buffer: Buffer) => writeBinaryFile(grants, p, buffer),
+    readMdImage: (mdPath: string, reference: string) => readMdImage(grants, mdPath, reference),
     statFile: (p: string) => statFile(grants, p),
     hashFile: (p: string, algo: string) => hashFile(grants, p, algo),
     readDirectory: (p: string) => readDirectory(grants, p),

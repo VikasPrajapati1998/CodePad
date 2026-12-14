@@ -45,6 +45,7 @@ const api: CodePadApi = {
   confirmClose: invoke('dialog:confirmClose'),
   readFile: invoke('fs:read'),
   readBinary: invoke('fs:readBinary'),
+  mdImage: invoke('md:image'),
   writeBinary: invoke('fs:writeBinary'),
   writeFile: invoke('fs:write'),
   readDir: invoke('fs:readDir'),

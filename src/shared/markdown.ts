@@ -2,7 +2,7 @@
  * Markdown parser of the read-mode preview: source text in, a small node tree out (never HTML), so the renderer builds
  * the page with createElement and textContent only. Supported: ATX and setext headings, paragraphs, emphasis, strong,
  * strike-through, inline code, fenced and indented code, blockquotes, nested ordered/unordered/task lists, GFM tables,
- * rules, inline links, autolinks and bare http(s) links, images (alt text only), hard breaks, escapes and a few
+ * rules, inline links, autolinks and bare http(s) links, images (alt text and raw target), hard breaks, escapes and a few
  * entities. Not supported (shown as plain text): reference-style links, raw HTML, footnotes.
  * Work is bounded: the input is cut at MAX_INPUT, nesting at MAX_DEPTH, inline text is parsed in short segments and
  * every scan is linear or limited to a short window, so no input makes the parser blow up.
@@ -21,6 +21,8 @@
   /** Inline text longer than this is parsed in pieces so that unmatched markers cannot cost quadratic time. */
   const INLINE_SEGMENT = 2000;
   const MAX_LINK_PART = 1500;
+  /** Longest image target: a data: URI is the only one that needs more than MAX_LINK_PART. */
+  const MAX_IMAGE_PART = 300000;
   const MAX_LABEL = 400;
   const MAX_TABLE_ROWS = 2000;
   const MAX_TABLE_COLUMNS = 64;
@@ -170,7 +172,7 @@
   }
 
   /** Parses `[label](target "title")` starting at the `[` at `open`. */
-  function parseLinkAt(text: string, open: number): LinkMatch | null {
+  function parseLinkAt(text: string, open: number, maxPart = MAX_LINK_PART): LinkMatch | null {
     const close = findClosingBracket(text, open);
     if (close < 0 || text[close + 1] !== '(') {
       return null;
@@ -182,7 +184,7 @@
     let href = '';
     if (text[index] === '<') {
       const end = text.indexOf('>', index + 1);
-      if (end < 0 || end - index > MAX_LINK_PART || text.slice(index, end).includes('\n')) {
+      if (end < 0 || end - index > maxPart || text.slice(index, end).includes('\n')) {
         return null;
       }
       href = text.slice(index + 1, end);
@@ -190,7 +192,7 @@
     } else {
       const start = index;
       let level = 0;
-      while (index < text.length && index - start < MAX_LINK_PART) {
+      while (index < text.length && index - start < maxPart) {
         const char = text[index];
         if (char === '\\') {
           index += 2;
@@ -393,10 +395,10 @@
           index += 1;
         }
       } else if (char === '!' && text[index + 1] === '[') {
-        const link = parseLinkAt(text, index + 1);
+        const link = parseLinkAt(text, index + 1, MAX_IMAGE_PART);
         if (link) {
           flush();
-          out.push({ type: 'image', alt: plainText(parseInline(link.label, depth + 1, true)) });
+          out.push({ type: 'image', alt: plainText(parseInline(link.label, depth + 1, true)), src: link.href.trim() });
           index = link.end;
         } else {
           buffer += char;
@@ -466,6 +468,14 @@
       if (cut < text.length) {
         const space = text.indexOf(' ', cut);
         cut = space >= 0 && space < cut + 200 ? space + 1 : cut;
+        // A data: image target has no spaces and must not be cut in the middle.
+        const data = text.lastIndexOf('](data:', cut);
+        if (data >= start) {
+          const close = text.indexOf(')', Math.max(cut, data));
+          if (close >= 0 && close - data <= MAX_IMAGE_PART) {
+            cut = Math.max(cut, close + 1);
+          }
+        }
       }
       out.push(...parseInline(text.slice(start, cut), 0, false));
       start = cut;
@@ -774,5 +784,44 @@
     return parseBlocks(text.replace(/\r\n?/g, '\n').split('\n').map(expandLeading), 0);
   }
 
-  return { MAX_INPUT, MAX_DEPTH, parse, safeHref };
+  /** Fence languages that Monaco knows under another id (used when no id, alias or extension matches). */
+  const LANGUAGE_FALLBACKS: Record<string, string> = {
+    zsh: 'shell',
+    console: 'shell',
+    shellsession: 'shell',
+    jsonc: 'json',
+    toml: 'ini',
+    svg: 'xml',
+    vue: 'html',
+  };
+  const PLAIN_LANGUAGES = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'none']);
+
+  /**
+   * The language id for the info string of a code fence.
+   * @param lang The fence language (first word of the info string), e.g. 'js', 'c#', '{.python}'.
+   * @param languages The languages the editor knows (id, aliases, extensions).
+   * @returns A language id from the list, or null for plain, unknown or empty languages.
+   */
+  function fenceLanguage(lang: string, languages: readonly CodePadMdLanguage[]): string | null {
+    const key = lang.trim().toLowerCase().replace(/^[{.]+/, '').split(/[{},:=\s]/)[0];
+    if (PLAIN_LANGUAGES.has(key)) {
+      return null;
+    }
+    const byId = languages.find((entry) => entry.id === key);
+    if (byId) {
+      return byId.id;
+    }
+    const byAlias = languages.find((entry) => (entry.aliases ?? []).some((alias) => alias.toLowerCase() === key));
+    if (byAlias) {
+      return byAlias.id;
+    }
+    const byExtension = languages.find((entry) => (entry.extensions ?? []).some((extension) => extension.toLowerCase() === `.${key}`));
+    if (byExtension) {
+      return byExtension.id;
+    }
+    const fallback = Object.hasOwn(LANGUAGE_FALLBACKS, key) ? LANGUAGE_FALLBACKS[key] : undefined;
+    return fallback !== undefined && languages.some((entry) => entry.id === fallback) ? fallback : null;
+  }
+
+  return { MAX_INPUT, MAX_DEPTH, parse, safeHref, fenceLanguage };
 });

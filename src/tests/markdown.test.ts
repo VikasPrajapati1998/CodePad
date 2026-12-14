@@ -108,7 +108,9 @@ test('links, images, autolinks and bare links', () => {
     type: 'paragraph',
     children: [{ type: 'link', href: 'https://a.example/x?y=(1)', children: [text('site')] }],
   });
-  assert.deepEqual(markdown.parse('![logo *x*](a.png)')[0], { type: 'paragraph', children: [{ type: 'image', alt: 'logo x' }] });
+  assert.deepEqual(markdown.parse('![logo *x*](a.png)')[0], { type: 'paragraph', children: [{ type: 'image', alt: 'logo x', src: 'a.png' }] });
+  const data = `data:image/png;base64,${'A'.repeat(5000)}`;
+  assert.deepEqual(markdown.parse(`![d](${data})`)[0], { type: 'paragraph', children: [{ type: 'image', alt: 'd', src: data }] });
   assert.deepEqual(markdown.parse('<https://a.example> <me@a.example>')[0], {
     type: 'paragraph',
     children: [
@@ -172,4 +174,26 @@ test('hostile input finishes quickly', () => {
 test('input beyond MAX_INPUT is ignored, not an error', () => {
   const blocks = markdown.parse(`# Head\n\n${'word '.repeat(markdown.MAX_INPUT)}`);
   assert.equal(blocks[0].type, 'heading');
+});
+
+test('fenceLanguage maps fence names to editor language ids', () => {
+  const languages: CodePadMdLanguage[] = [
+    { id: 'javascript', aliases: ['JavaScript', 'js'], extensions: ['.js', '.jsx'] },
+    { id: 'csharp', aliases: ['C#', 'csharp'], extensions: ['.cs'] },
+    { id: 'python', aliases: ['Python', 'py'], extensions: ['.py'] },
+    { id: 'shell', aliases: ['shell', 'sh', 'bash'] },
+    { id: 'json', extensions: ['.json'] },
+    { id: 'plaintext', aliases: ['Plain Text', 'text'] },
+  ];
+  assert.equal(markdown.fenceLanguage('js', languages), 'javascript');
+  assert.equal(markdown.fenceLanguage('JS', languages), 'javascript');
+  assert.equal(markdown.fenceLanguage('c#', languages), 'csharp');
+  assert.equal(markdown.fenceLanguage('{.python}', languages), 'python');
+  assert.equal(markdown.fenceLanguage('js{1,3}', languages), 'javascript');
+  assert.equal(markdown.fenceLanguage('jsx', languages), 'javascript');
+  assert.equal(markdown.fenceLanguage('zsh', languages), 'shell');
+  assert.equal(markdown.fenceLanguage('jsonc', languages), 'json');
+  assert.equal(markdown.fenceLanguage('text', languages), null);
+  assert.equal(markdown.fenceLanguage('', languages), null);
+  assert.equal(markdown.fenceLanguage('nonsense', languages), null);
 });

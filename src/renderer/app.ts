@@ -76,6 +76,15 @@
     '.csv': 'sheet',
     '.tsv': 'sheet',
     '.pdf': 'pdf',
+    '.png': 'image',
+    '.jpg': 'image',
+    '.jpeg': 'image',
+    '.gif': 'image',
+    '.webp': 'image',
+    '.bmp': 'image',
+    '.ico': 'image',
+    '.svg': 'image',
+    '.avif': 'image',
   };
   const NOT_AVAILABLE_MESSAGE = 'Not available for this file type.';
 
@@ -1349,7 +1358,7 @@
     let ok: boolean;
     if (tab.kind !== 'text') {
       if (tab.view.readOnly) {
-        setStatus('This PDF is view-only.');
+        setStatus('This tab is view-only.');
         return false;
       }
       if (!(tab.view.saveMode === 'overwrite' && tab.path)) {
@@ -1384,7 +1393,7 @@
   /** Save As for a document: the view picks the formats and suggested name; a PDF never targets its original. */
   async function saveViewTabAs(tab: CodePadViewTab): Promise<boolean> {
     if (tab.view.readOnly) {
-      setStatus('This PDF is view-only.');
+      setStatus('This tab is view-only.');
       return false;
     }
     const folder = tab.path ? tab.path.slice(0, Math.max(tab.path.lastIndexOf('/'), tab.path.lastIndexOf('\\')) + 1) : '';
@@ -2161,15 +2170,16 @@
   }
 
   // Libraries the editors load lazily; ctx.libs.load reuses their files and globals.
-  const LIB_SCRIPTS: Record<string, { path: string; global: 'mammoth' | 'docx' | 'XLSX' }> = {
+  const LIB_SCRIPTS: Record<string, { path: string; global: 'mammoth' | 'docx' | 'XLSX' | 'mermaid' }> = {
     mammoth: { path: 'mammoth/mammoth.browser.min.js', global: 'mammoth' },
     docx: { path: 'docx/dist/index.iife.js', global: 'docx' },
     xlsx: { path: 'xlsx/dist/xlsx.full.min.js', global: 'XLSX' },
+    mermaid: { path: 'mermaid/dist/mermaid.min.js', global: 'mermaid' },
   };
   const PDFJS_MODULE = 'pdfjs-dist/build/pdf.min.mjs';
   const PDFJS_WORKER = 'pdfjs-dist/build/pdf.worker.min.mjs';
 
-  /** Loads 'mammoth', 'xlsx', 'docx' or 'pdfjs' (pdf.js with its worker configured) and returns the library. */
+  /** Loads 'mammoth', 'xlsx', 'docx', 'mermaid' or 'pdfjs' (pdf.js with its worker configured) and returns the library. */
   async function loadLibrary<K extends keyof CodePadLibraries>(name: K): Promise<CodePadLibraries[K]> {
     const util = window.CodePadEditors.util;
     if (name === 'pdfjs') {

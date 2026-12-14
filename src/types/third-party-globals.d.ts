@@ -19,6 +19,17 @@ type PdfLibModule = typeof import('../../node_modules/@cantoo/pdf-lib/cjs/api/in
 type FontkitModule = typeof import('../../node_modules/@pdf-lib/fontkit/fontkit');
 /** mammoth (global `mammoth`, mammoth.browser.min.js). */
 type MammothModule = typeof import('../../node_modules/mammoth/lib/index');
+/** The part of mermaid (global `mermaid`, dist/mermaid.min.js) the Markdown preview uses. */
+interface MermaidModule {
+  initialize(config: {
+    startOnLoad: boolean;
+    securityLevel: 'strict';
+    theme: 'base';
+    themeVariables: Record<string, string>;
+    themeCSS: string;
+  }): void;
+  render(id: string, text: string): Promise<{ svg: string }>;
+}
 
 /** The Monaco AMD loader (`vs/loader.js`). */
 interface MonacoAmdRequire {
@@ -38,6 +49,9 @@ interface Window {
   define?: MonacoAmdDefine;
   /** Lazy libraries: undefined until the editor module that needs them has loaded the script. */
   mammoth?: MammothModule;
+  mermaid?: MermaidModule;
+  /** Set by the markdown-preview feature: renders Markdown into any element with the preview's look (colors, code, diagrams, images). */
+  CodePadMarkdownView?: { renderInto(host: HTMLElement, source: string, markdownPath: string | null): void };
   docx?: DocxModule;
   XLSX?: XlsxModule;
   PDFLib?: PdfLibModule;

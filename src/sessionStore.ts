@@ -12,7 +12,7 @@ const MAX_SESSION_NAME = 60;
 const MAX_NAME_LENGTH = 255;
 const MAX_LANGUAGE_LENGTH = 64;
 const EOLS = new Set(['lf', 'crlf', 'cr']);
-const KINDS = new Set(['text', 'docx', 'sheet', 'pdf']);
+const KINDS = new Set(['text', 'docx', 'sheet', 'pdf', 'image']);
 
 type Eol = 'lf' | 'crlf' | 'cr';
 type JsonObject = Record<string, unknown>;

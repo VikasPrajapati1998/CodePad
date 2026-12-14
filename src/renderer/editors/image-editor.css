@@ -1,0 +1,75 @@
+.cp-image {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-side);
+  color: var(--fg);
+  outline: none;
+  font-size: 13px;
+}
+
+.cp-image-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 8px;
+  background: var(--bg-tab);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.cp-image-btn {
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 2px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.cp-image-btn:hover {
+  background: var(--bg-hover);
+}
+
+.cp-image-label {
+  color: var(--fg-dim);
+  min-width: 44px;
+  text-align: center;
+}
+
+.cp-image-info {
+  color: var(--fg-dim);
+  margin-left: 8px;
+}
+
+.cp-image-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: auto;
+  cursor: grab;
+  touch-action: none;
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(45deg, rgba(128, 128, 128, 0.18) 25%, transparent 25%, transparent 75%, rgba(128, 128, 128, 0.18) 75%),
+    linear-gradient(45deg, rgba(128, 128, 128, 0.18) 25%, transparent 25%, transparent 75%, rgba(128, 128, 128, 0.18) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
+
+.cp-image-stage.cp-image-dragging {
+  cursor: grabbing;
+}
+
+.cp-image-img {
+  /* auto margins center a small image and keep a large one scrollable from its top-left corner */
+  margin: auto;
+  flex: none;
+  max-width: none;
+  user-select: none;
+  image-rendering: auto;
+}

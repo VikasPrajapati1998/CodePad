@@ -43,6 +43,7 @@ const ROOTS = [
   ['Encoding', 'E&ncoding'],
   ['Tools', '&Tools'],
   ['AI', '&AI'],
+  ['Map', '&Map'],
   ['Macro', '&Macro'],
   ['Window', '&Window'],
   ['Help', '&Help'],
@@ -262,7 +263,11 @@ function buildMenu(context: MenuContext): void {
       return;
     }
     const items = node.children.length ? toItems(node.children) : [];
-    if (items.length > 0) {
+    const only = node.children.length === 1 ? node.children[0] : undefined;
+    if (only && 'entry' in only && process.platform !== 'darwin') {
+      // A root with a single command is a plain menu-bar button (click runs it); macOS needs a submenu.
+      template.push(new MenuItem({ label, click: () => sendCommand(only.entry.id) }));
+    } else if (items.length > 0) {
       template.push(new MenuItem({ label, submenu: makeMenu(items) }));
     }
   });

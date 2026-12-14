@@ -1,6 +1,6 @@
 // View, encoding, theme, outline and settings commands. Loaded by the main
 // process (menuBuilder.ts) only; the matching run() handlers are registered by
-// renderer/features/{view,encoding,themes,outline,settings-panel}.ts.
+// renderer/features/{view,encoding,themes,outline,map-panel,settings-panel}.ts.
 const THEMES: Array<[string, string]> = [
   ['dark', 'Dark'],
   ['light', 'Light'],
@@ -36,6 +36,7 @@ const commands: CommandEntry[] = [
   { id: 'view.showExplorer', title: 'Show Explorer', menu: 'View/Panels', order: 100, accelerator: 'CmdOrCtrl+Shift+E', when: 'any' },
   { id: 'view.showDocuments', title: 'Show Documents', menu: 'View/Panels', order: 110, accelerator: 'CmdOrCtrl+Shift+D', when: 'any' },
   { id: 'view.outline', title: 'Outline', menu: 'View/Panels', order: 120, accelerator: 'CmdOrCtrl+Shift+Y', when: 'any', large: 'off' },
+  { id: 'view.map', title: 'Map', menu: 'Map', order: 10, when: 'any' },
   { id: 'view.toggleBottomPanel', title: 'Toggle Bottom Panel', menu: 'View/Panels', order: 130, accelerator: 'CmdOrCtrl+J', when: 'any' },
   { id: 'view.summary', title: 'Summary...', menu: 'View/Panels', order: 140, separatorBefore: true },
   { id: 'view.zen', title: 'Distraction Free Mode', menu: 'View', order: 150, separatorBefore: true, accelerator: 'CmdOrCtrl+Shift+F11', when: 'any' },

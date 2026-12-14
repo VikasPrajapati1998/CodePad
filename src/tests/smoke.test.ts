@@ -32,7 +32,7 @@ const packageJson: PackageJson = JSON.parse(readText(path.join(ROOT, 'package.js
 
 /** The src/ and dist/ command tables, as menuBuilder.ts loads them. */
 const TABLE_MODULES = ['core', 'search', 'text', 'view', 'tabs', 'ai', 'large'];
-const MENU_ROOTS = ['File', 'Edit', 'Search', 'View', 'Encoding', 'Tools', 'AI', 'Macro', 'Window', 'Help'];
+const MENU_ROOTS = ['File', 'Edit', 'Search', 'View', 'Encoding', 'Tools', 'AI', 'Map', 'Macro', 'Window', 'Help'];
 const tables: Array<{ module: string; entries: CommandEntry[] }> = TABLE_MODULES.map((module) => ({
   module,
   entries: require(`../shared/commands/${module}.commands`),

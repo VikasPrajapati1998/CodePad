@@ -294,3 +294,35 @@ declare var CodePadSuggestText: CodePadSuggestTextApi;
 declare var CodePadSettingsSchema: CodePadSettingsSchemaApi;
 declare var CodePadSearchCore: CodePadSearchCoreApi;
 declare var CodePadTextCommands: CommandEntry[];
+declare var CodePadMindMap: CodePadMindMapApi;
+
+// ---------- Mind map (shared/mindMap) ----------
+
+/** One node of a document's mind map. `line` is the 1-based source line, 0 when there is none. */
+interface CodePadMindMapNode {
+  /** Path id ('r' for the root, 'r.0.2' for the third child of the first child); stable while the structure is. */
+  id: string;
+  label: string;
+  line: number;
+  children: CodePadMindMapNode[];
+  /** True on a "+N more" node: its children are the entries that did not fit beside its siblings (collapsed at first). */
+  more?: boolean;
+}
+
+interface CodePadMindMapApi {
+  readonly MAX_INPUT: number;
+  readonly MAX_LINES: number;
+  readonly MAX_LABEL: number;
+  readonly MAX_CHILDREN: number;
+  /** Levels below the root. */
+  readonly MAX_DEPTH: number;
+  readonly MAX_NODES: number;
+  /**
+   * Deterministic map of a text (Markdown, plain text, JSON, YAML, INI, CSV or source code by language id and file
+   * extension). The root is the document title (a lone Markdown H1) or the file name; surplus children collapse into a
+   * "+N more" node.
+   */
+  build(text: string, languageId: string, fileName: string): CodePadMindMapNode;
+  /** The complete source text behind a node (its lines up to the next node); the label for "+N more" nodes. */
+  detailOf(text: string, tree: CodePadMindMapNode, id: string): string;
+}

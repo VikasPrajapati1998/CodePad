@@ -67,6 +67,10 @@ interface CpReadBinaryOk {
 }
 type CpReadBinaryResult = CpReadBinaryTooLarge | CpReadBinaryOk;
 
+/** Why the Markdown preview could not show a local image (fixed codes, no paths). */
+type CpMdImageCode = 'invalid' | 'remote' | 'type' | 'denied' | 'missing' | 'too-large' | 'unreadable';
+type CpMdImageResult = { ok: true; dataUrl: string; mime: string } | { ok: false; code: CpMdImageCode };
+
 interface CpWriteOptions {
   /** Write even when characters cannot be represented in the encoding. */
   allowLossy?: boolean;
@@ -161,7 +165,7 @@ interface CpMacro {
 
 // ---------- Sessions ----------
 
-type CpTabKind = 'text' | 'docx' | 'sheet' | 'pdf';
+type CpTabKind = 'text' | 'docx' | 'sheet' | 'pdf' | 'image';
 
 /** A tab as stored in (and restored from) a session. Text-only fields are absent on document tabs. */
 interface CpSessionTab {
@@ -787,6 +791,8 @@ interface CpIpcChannels {
   'dialog:confirmClose': CpChannel<[name: string, kind?: string], number>;
   'fs:read': CpChannel<[path: string, options?: CpReadTextOptions], CpReadTextResult>;
   'fs:readBinary': CpChannel<[path: string], CpReadBinaryResult>;
+  /** Image a markdown file refers to: only the markdown tab's path and the reference text are sent; main decides. */
+  'md:image': CpChannel<[markdownPath: string, reference: string], CpMdImageResult>;
   'fs:writeBinary': CpChannel<[path: string, bytes: ArrayBufferView | ArrayBuffer], CpFileStamp>;
   'fs:write': CpChannel<
     [path: string, content: string, encoding?: string, options?: CpWriteOptions],
@@ -970,6 +976,7 @@ interface CodePadApi {
   confirmClose: CpInvoke<'dialog:confirmClose'>;
   readFile: CpInvoke<'fs:read'>;
   readBinary: CpInvoke<'fs:readBinary'>;
+  mdImage: CpInvoke<'md:image'>;
   writeBinary: CpInvoke<'fs:writeBinary'>;
   writeFile: CpInvoke<'fs:write'>;
   readDir: CpInvoke<'fs:readDir'>;

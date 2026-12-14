@@ -162,6 +162,7 @@ const MAX_DIALOG_NAME = 60;
 const MAX_KEEP_PATHS = 2000;
 const MAX_SAVE_FILTERS = 6;
 const DOCUMENT_EXTENSIONS = ['docx', 'xlsx', 'xls', 'ods', 'csv', 'tsv', 'pdf'];
+const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg', 'avif'];
 
 /**
  * No fixed minimum layout: a window may shrink until little more than the title bar with the OS minimise, maximise
@@ -807,6 +808,7 @@ function registerIpc(): void {
       filters: [
         { name: 'All Files', extensions: ['*'] },
         { name: 'Documents and Spreadsheets', extensions: DOCUMENT_EXTENSIONS },
+        { name: 'Images', extensions: IMAGE_EXTENSIONS },
       ],
     });
     if (result.canceled) {
@@ -879,6 +881,7 @@ function registerIpc(): void {
     }),
   );
   handle('fs:readBinary', (target, filePath) => target.access.readBinaryFile(filePath));
+  handle('md:image', (target, markdownPath, reference) => target.access.readMdImage(markdownPath, reference));
   handle('fs:writeBinary', (target, filePath, bytes) => {
     if (!ArrayBuffer.isView(bytes) && !(bytes instanceof ArrayBuffer)) {
       throw new Error('Invalid file data.');

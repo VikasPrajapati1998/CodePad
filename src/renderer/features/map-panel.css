@@ -1,0 +1,60 @@
+/* Map panel: toolbar, note and the SVG stage. The map colours are SVG attributes written from the theme variables. */
+.cp-map { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.cp-map-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.cp-map-filter {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.cp-map-buttons { display: flex; flex-wrap: wrap; gap: 4px; }
+.cp-map-button {
+  padding: 2px 8px;
+  color: var(--fg);
+  background: var(--bg-tab);
+  border: 1px solid var(--border);
+  font: inherit;
+  cursor: pointer;
+}
+.cp-map-button:hover { background: var(--bg-hover); }
+.cp-map-note { padding: 8px 12px; color: var(--fg-dim); }
+.cp-map-note[hidden] { display: none; }
+.cp-map-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--bg); }
+.cp-map-svg { display: block; width: 100%; height: 100%; cursor: grab; outline: none; touch-action: none; user-select: none; }
+.cp-map-svg:active { cursor: grabbing; }
+.cp-map-svg:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.cp-map-svg [data-node] { cursor: pointer; }
+.cp-map-svg [data-chevron] { cursor: pointer; }
+
+/* Full-area map view: replaces the editor area while body[data-map-view] is set. */
+#map-view { display: none; flex: 1; min-height: 0; flex-direction: column; background: var(--bg); }
+body[data-map-view='on'] #map-view { display: flex; }
+body[data-map-view='on'] #editor,
+body[data-map-view='on'] #views,
+body[data-map-view='on'] #welcome,
+body[data-map-view='on'][data-md-preview] #md-preview { display: none; }
+.cp-map-view-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; border-bottom: 1px solid var(--border); font-weight: 600; }
+.cp-map-view-body { flex: 1; min-height: 0; }
+#map-view .cp-map-bar { flex-direction: row; align-items: center; flex-wrap: wrap; }
+#map-view .cp-map-filter { width: 240px; }
+
+/* Full text of a point (double click on a node). */
+.cp-map { position: relative; }
+.cp-map-detail { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, 0.35); z-index: 5; }
+.cp-map-detail[hidden] { display: none; }
+.cp-map-detail-card { display: flex; flex-direction: column; gap: 8px; width: min(720px, 100%); max-height: 100%; padding: 12px 14px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+.cp-map-detail-title { font-weight: 600; }
+.cp-map-detail-body { margin: 0; overflow: auto; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.5; user-select: text; }
+.cp-map-detail-body.cp-md-embed { white-space: normal; font: 15px/1.6 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif; }
+
+.cp-map-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.cp-map-detail-x { flex: none; width: 26px; height: 26px; padding: 0; color: var(--fg); background: none; border: 0; border-radius: 4px; font-size: 20px; line-height: 1; cursor: pointer; }
+.cp-map-detail-x:hover { background: var(--bg-hover); }

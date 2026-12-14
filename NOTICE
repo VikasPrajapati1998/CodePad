@@ -2,7 +2,7 @@ CodePad third-party notices (AI features and bundled tools)
 
 CodePad's own code is MIT licensed (see LICENSE). The AI features and the bundled browser use the components below.
 The licenses of the other bundled libraries (Monaco Editor, pdf.js, pdf-lib, mammoth, docx, SheetJS,
-iconv-lite) are shipped next to those libraries.
+iconv-lite, mermaid) are shipped next to those libraries.
 
 AI model: Qwen3.5-0.8B
   Copyright (c) Alibaba Cloud, Qwen team. Apache License 2.0.

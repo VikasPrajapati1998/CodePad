@@ -357,7 +357,7 @@ kbd {
 
 /* Text-only status items are meaningless for document tabs, which show their own info instead. */
 #status-info { display: none; }
-body:is([data-kind='docx'], [data-kind='sheet'], [data-kind='pdf'], [data-kind='diff']) #status-info { display: inline; }
-body:is([data-kind='docx'], [data-kind='sheet'], [data-kind='pdf'], [data-kind='diff']) :is(#status-pos, #status-eol, #status-encoding, #status-lang) {
+body:is([data-kind='docx'], [data-kind='sheet'], [data-kind='pdf'], [data-kind='image'], [data-kind='diff']) #status-info { display: inline; }
+body:is([data-kind='docx'], [data-kind='sheet'], [data-kind='pdf'], [data-kind='image'], [data-kind='diff']) :is(#status-pos, #status-eol, #status-encoding, #status-lang) {
   display: none;
 }

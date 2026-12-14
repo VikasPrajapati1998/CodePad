@@ -8,7 +8,7 @@
 
 // ---------- Tabs ----------
 
-type CodePadTabKind = 'text' | 'docx' | 'sheet' | 'pdf' | 'diff';
+type CodePadTabKind = 'text' | 'docx' | 'sheet' | 'pdf' | 'image' | 'diff';
 /** Kinds rendered by an editor module (`CodePadEditors`) instead of Monaco. */
 type CodePadViewKind = Exclude<CodePadTabKind, 'text'>;
 /** Kinds backed by a file on disk that an editor module opens. */
@@ -790,6 +790,7 @@ interface CodePadLibraries {
   docx: DocxModule;
   xlsx: XlsxModule;
   pdfjs: PdfJsModule;
+  mermaid: MermaidModule;
 }
 
 interface CodePadLibsApi {
