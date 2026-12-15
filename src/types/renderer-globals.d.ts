@@ -275,6 +275,20 @@ interface CodePadBusApi {
   emit<K extends CodePadEventName>(name: K, ...args: CodePadEventMap[K]): void;
 }
 
+/** Pinch / Ctrl+wheel zoom of one file view (core/viewZoom.ts). */
+interface CodePadViewZoomApi {
+  readonly MIN_ZOOM: number;
+  readonly MAX_ZOOM: number;
+  /** True for a wheel event that means zoom (a touchpad pinch or Ctrl held), never a plain scroll. */
+  isZoomWheel(event: WheelEvent): boolean;
+  /** Keeps a zoom value inside MIN_ZOOM..MAX_ZOOM. */
+  clampZoom(zoom: number): number;
+  /** Multiplier for one zoom wheel event: above 1 zooms in, below 1 zooms out. */
+  wheelFactor(event: WheelEvent): number;
+  /** Calls `onZoom` for every zoom wheel event over `target`; returns a function that removes the listener. */
+  bind(target: HTMLElement, onZoom: (factor: number, event: WheelEvent) => void): () => void;
+}
+
 // ---------- Commands ----------
 
 type CodePadCommandArgs = Record<string, unknown>;
@@ -828,6 +842,7 @@ interface CodePadCtx {
 // ---------- Globals set by renderer/core/*.ts ----------
 
 declare var CodePadBus: Readonly<CodePadBusApi>;
+declare var CodePadViewZoom: Readonly<CodePadViewZoomApi>;
 declare var CodePadCommands: Readonly<CodePadCommandsApi>;
 declare var CodePadSettings: Readonly<CodePadSettingsApi>;
 declare var CodePadThemes: Readonly<CodePadThemesApi>;

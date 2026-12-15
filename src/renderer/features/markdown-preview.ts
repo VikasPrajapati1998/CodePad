@@ -289,6 +289,14 @@
       preview.setAttribute('aria-label', 'Markdown preview');
       editorEl.after(preview);
 
+      // Pinch / Ctrl+wheel scales the preview content only (CSS zoom on the preview element).
+      let previewZoom = 1;
+      CodePadViewZoom.bind(preview, (factor) => {
+        previewZoom = CodePadViewZoom.clampZoom(previewZoom * factor);
+        preview.style.zoom = String(previewZoom);
+        ctx.status.set(`Zoom: ${Math.round(previewZoom * 100)}%`);
+      });
+
       /** The tab whose preview is on screen. */
       let shown: CodePadTextTab | null = null;
       /** The tab whose model is being watched for content and language changes. */

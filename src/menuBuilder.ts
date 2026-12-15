@@ -195,6 +195,13 @@ function buildMenu(context: MenuContext): void {
   );
 
   function leaf(entry: TableEntry): MenuItem[] {
+    if (entry.role === 'zoomIn') {
+      // The role's own accelerator is Ctrl+Plus, which needs Shift on most layouts; the hidden twin makes plain Ctrl+= work.
+      return [
+        safeItem({ role: 'zoomIn' }),
+        safeItem({ role: 'zoomIn', accelerator: 'CommandOrControl+=', visible: false }),
+      ];
+    }
     if (entry.role) {
       return [safeItem({ role: entry.role })];
     }

@@ -132,6 +132,8 @@
   box-sizing: border-box;
 }
 
+.cp-sheet-hdr { font-size: calc(13px * var(--cp-sheet-zoom, 1)); }
+
 .cp-sheet-hdr.sel { background: var(--bg-hover); color: var(--fg); }
 .cp-sheet-hdr.full { background: var(--accent); color: #fff; }
 
@@ -156,7 +158,8 @@
   white-space: pre;
   text-overflow: clip;
   padding: 0 4px;
-  line-height: 21px;
+  font-size: calc(13px * var(--cp-sheet-zoom, 1));
+  line-height: calc(21px * var(--cp-sheet-zoom, 1));
   box-sizing: border-box;
 }
 
@@ -185,7 +188,8 @@
   z-index: 3;
   margin: 0;
   padding: 0 4px;
-  line-height: 21px;
+  font-size: calc(13px * var(--cp-sheet-zoom, 1));
+  line-height: calc(21px * var(--cp-sheet-zoom, 1));
   resize: none;
   overflow: hidden;
   white-space: pre;

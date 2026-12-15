@@ -102,6 +102,7 @@ CodePad/
 │   │   ├── ui.js           # window.CodePadUI: modal, prompt, confirm, pick, contextMenu, output
 │   │   ├── panels.js       # window.CodePadPanels: left sidebar tab strip + bottom panel host, resizers, badges
 │   │   ├── explorer.js     # window.CodePadExplorer: the Explorer tree (lazy rows, multi-select, context menu, F2/Delete/Ctrl+X/C/V, drag and drop move/copy, toolbar, empty state); file changes via `api.files.*`, folders re-read after each operation, tabs follow renamed/moved files through app.js callbacks
+│   │   ├── viewZoom.js     # window.CodePadViewZoom: pinch / Ctrl+wheel zoom helper (wheelFactor, clampZoom, bind); each file view scales its own content only (md preview, docx, sheet, Monaco via app.js; image and pdf have their own)
 │   │   ├── features.js     # window.CodePadFeatures: register/initAll for the feature modules
 │   │   └── core.css        # Styles for modals, pick lists, context menus, buttons
 │   ├── editors/

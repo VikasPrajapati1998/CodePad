@@ -2556,8 +2556,37 @@
     document.addEventListener('drop', preventFileDrop, true);
   }
 
+  /**
+   * Pinch / Ctrl+wheel over any Monaco editor (tabs, diff, split view) zooms the text of the editors only, through
+   * Monaco's own zoom level; the window is never scaled. Needs the editor.mouseWheelZoom setting.
+   */
+  function installEditorPinchZoom(): void {
+    const levelsPerFactor = 1 / Math.log(1.1);
+    document.addEventListener(
+      'wheel',
+      (event) => {
+        if (!CodePadViewZoom.isZoomWheel(event)) {
+          return;
+        }
+        const target = event.target;
+        if (!(target instanceof Element) || !target.closest('.monaco-editor')) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (!appSettings.get('editor.mouseWheelZoom')) {
+          return;
+        }
+        const zoom = monaco.editor.EditorZoom;
+        zoom.setZoomLevel(zoom.getZoomLevel() + Math.log(CodePadViewZoom.wheelFactor(event)) * levelsPerFactor);
+      },
+      { passive: false, capture: true },
+    );
+  }
+
   async function init(): Promise<void> {
     monaco = window.monaco;
+    installEditorPinchZoom();
     const firstStart = await appSettings.load();
     if (firstStart) {
       await migrateLegacySettings();

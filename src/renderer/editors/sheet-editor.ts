@@ -51,6 +51,8 @@
     cc: number | null;
     /** Cached column x offsets; null when stale. */
     colX: number[] | null;
+    /** View zoom the cached column offsets were built for (set by the view; widths in colW stay unscaled). */
+    scale: number;
     scrollTop: number;
     scrollLeft: number;
     sel: Selection4;
@@ -490,7 +492,7 @@
 
   function newSheet(name: string): Sheet {
     return {
-      name, rows: [], merges: [], colW: [], nRows: 100, nCols: 26, cc: null, colX: null,
+      name, rows: [], merges: [], colW: [], nRows: 100, nCols: 26, cc: null, colX: null, scale: 1,
       scrollTop: 0, scrollLeft: 0, sel: { ar: 0, ac: 0, fr: 0, fc: 0 }
     };
   }
@@ -548,7 +550,7 @@
     s.colX = null;
   }
 
-  function colWidth(s: Sheet, c: number): number { return s.colW[c] || DEF_COL_W; }
+  function colWidth(s: Sheet, c: number): number { return (s.colW[c] || DEF_COL_W) * s.scale; }
 
   function computeColX(s: Sheet): number[] {
     const x: number[] = new Array(s.nCols + 1);
@@ -1012,7 +1014,18 @@
     let rowHdrW = 46;
     let resizeObs: ResizeObserver | null = null;
 
-    const sh = (): Sheet => sheets[activeIdx];
+    // View zoom (pinch / Ctrl+wheel): scales rows, columns and cell text; stored widths stay unscaled.
+    let zoom = 1;
+    let rowH = ROW_H;
+    let hdrH = HEADER_H;
+    const sh = (): Sheet => {
+      const s = sheets[activeIdx];
+      if (s.scale !== zoom) {
+        s.scale = zoom;
+        s.colX = null;
+      }
+      return s;
+    };
 
     // ---- DOM
     const root = el('div', 'cp-sheet');
@@ -1164,16 +1177,16 @@
     const ensureVisible = (r: number, c: number): void => {
       const s = sh();
       const W = scroller.clientWidth - rowHdrW;
-      const H = scroller.clientHeight - HEADER_H;
+      const H = scroller.clientHeight - hdrH;
       if (W <= 0 || H <= 0) return;
       const cx = s.colX || computeColX(s);
       const left = cx[c];
       const right = cx[c + 1];
       if (left < scroller.scrollLeft) scroller.scrollLeft = left;
       else if (right > scroller.scrollLeft + W) scroller.scrollLeft = right - W;
-      const top = r * ROW_H;
+      const top = r * rowH;
       if (top < scroller.scrollTop) scroller.scrollTop = top;
-      else if (top + ROW_H > scroller.scrollTop + H) scroller.scrollTop = top + ROW_H - H;
+      else if (top + rowH > scroller.scrollTop + H) scroller.scrollTop = top + rowH - H;
     };
 
     const setSel = (ar: number, ac: number, fr: number, fc: number, keepView?: boolean): void => {
@@ -1487,7 +1500,7 @@
       const cc2 = Math.min(c2, s.nCols - 1);
       return {
         x1: cx[c1] - sl, x2: cx[cc2 + 1] - sl,
-        y1: r1 * ROW_H - st, y2: (r2 + 1) * ROW_H - st
+        y1: r1 * rowH - st, y2: (r2 + 1) * rowH - st
       };
     };
 
@@ -1682,33 +1695,34 @@
       const W = scroller.clientWidth;
       const H = scroller.clientHeight;
       if (W <= 0 || H <= 0) return;
-      rowHdrW = rowHeaderWidth(s);
+      rowHdrW = Math.round(rowHeaderWidth(s) * zoom);
       const cx = s.colX || computeColX(s);
       const areaW = Math.max(W - rowHdrW, 0);
-      const areaH = Math.max(H - HEADER_H, 0);
+      const areaH = Math.max(H - hdrH, 0);
       frame.style.width = W + 'px';
       frame.style.height = H + 'px';
       frame.style.marginBottom = (-H) + 'px';
       sizer.style.width = (cx[s.nCols] + rowHdrW) + 'px';
-      sizer.style.height = (s.nRows * ROW_H + HEADER_H) + 'px';
+      sizer.style.height = (s.nRows * rowH + hdrH) + 'px';
       corner.style.width = rowHdrW + 'px';
-      corner.style.height = HEADER_H + 'px';
+      corner.style.height = hdrH + 'px';
       colHdr.style.left = rowHdrW + 'px';
       colHdr.style.width = areaW + 'px';
-      colHdr.style.height = HEADER_H + 'px';
-      rowHdr.style.top = HEADER_H + 'px';
+      colHdr.style.height = hdrH + 'px';
+      rowHdr.style.top = hdrH + 'px';
       rowHdr.style.width = rowHdrW + 'px';
       rowHdr.style.height = areaH + 'px';
       cellsEl.style.left = rowHdrW + 'px';
-      cellsEl.style.top = HEADER_H + 'px';
+      cellsEl.style.top = hdrH + 'px';
       cellsEl.style.width = areaW + 'px';
       cellsEl.style.height = areaH + 'px';
 
       const sl = scroller.scrollLeft;
       const st = scroller.scrollTop;
-      cellsEl.style.backgroundPosition = '0 ' + (-(st % ROW_H)) + 'px';
-      const r0 = Math.floor(st / ROW_H);
-      const r1 = Math.min(s.nRows - 1, Math.floor((st + areaH) / ROW_H));
+      cellsEl.style.backgroundPosition = '0 ' + (-(st % rowH)) + 'px';
+      cellsEl.style.backgroundSize = '100% ' + rowH + 'px';
+      const r0 = Math.floor(st / rowH);
+      const r1 = Math.min(s.nRows - 1, Math.floor((st + areaH) / rowH));
       const c0 = colAt(s, sl);
       const c1 = colAt(s, sl + areaW);
 
@@ -1723,7 +1737,7 @@
         h.textContent = colName(c);
         h.style.left = (cx[c] - sl) + 'px';
         h.style.width = (cx[c + 1] - cx[c]) + 'px';
-        h.style.height = HEADER_H + 'px';
+        h.style.height = hdrH + 'px';
         if (c >= rg.c1 && c <= cEnd) h.classList.add(fullCols(s) ? 'full' : 'sel');
         colFrag.appendChild(h);
       }
@@ -1732,9 +1746,9 @@
       for (let r = r0; r <= r1; r += 1) {
         const h = el('div', 'cp-sheet-hdr');
         h.textContent = String(r + 1);
-        h.style.top = (r * ROW_H - st) + 'px';
+        h.style.top = (r * rowH - st) + 'px';
         h.style.width = rowHdrW + 'px';
-        h.style.height = ROW_H + 'px';
+        h.style.height = rowH + 'px';
         if (r >= rg.r1 && r <= rEnd) h.classList.add(fullRows(s) ? 'full' : 'sel');
         rowFrag.appendChild(h);
       }
@@ -1781,7 +1795,7 @@
         for (let c = c0; c <= end; c += 1) {
           const cell = row[c];
           if (!cell || (vis.length && covered(r, c))) continue;
-          frag.appendChild(makeCell(cell, cx[c] - sl, r * ROW_H - st, cx[c + 1] - cx[c], ROW_H, false));
+          frag.appendChild(makeCell(cell, cx[c] - sl, r * rowH - st, cx[c + 1] - cx[c], rowH, false));
         }
       }
       vis.forEach((m) => {
@@ -2019,7 +2033,7 @@
       const rect = cellsEl.getBoundingClientRect();
       const x = e.clientX - rect.left + scroller.scrollLeft;
       const y = e.clientY - rect.top + scroller.scrollTop;
-      return { r: clamp(Math.floor(y / ROW_H), 0, s.nRows - 1), c: colAt(s, x) };
+      return { r: clamp(Math.floor(y / rowH), 0, s.nRows - 1), c: colAt(s, x) };
     };
 
     const resizeTarget = (e: MouseEvent): number => {
@@ -2037,7 +2051,7 @@
       if (!drag) return;
       const s = sh();
       if (drag.type === 'resize') {
-        const w = clamp(drag.startW + (e.clientX - drag.startX), MIN_COL_W, MAX_COL_W);
+        const w = clamp(Math.round(drag.startW + (e.clientX - drag.startX) / zoom), MIN_COL_W, MAX_COL_W);
         s.colW[drag.c] = w;
         s.colX = null;
         scheduleRender();
@@ -2118,7 +2132,7 @@
       } else if (colHdr.contains(target)) {
         const rc = resizeTarget(e);
         if (rc >= 0) {
-          beginDrag({ type: 'resize', c: rc, startX: e.clientX, startW: colWidth(s, rc), hadWidth: Boolean(s.colW[rc]) });
+          beginDrag({ type: 'resize', c: rc, startX: e.clientX, startW: s.colW[rc] || DEF_COL_W, hadWidth: Boolean(s.colW[rc]) });
           return;
         }
         const p = cellFromEvent(e);
@@ -2148,6 +2162,24 @@
       cellMenu(e.clientX, e.clientY);
     });
 
+    CodePadViewZoom.bind(scroller, (factor) => {
+      const next = CodePadViewZoom.clampZoom(zoom * factor);
+      const nextRowH = Math.round(ROW_H * next);
+      if (next === zoom || nextRowH === rowH) return;
+      const ratioY = nextRowH / rowH;
+      const ratioX = next / zoom;
+      const top = scroller.scrollTop * ratioY;
+      const left = scroller.scrollLeft * ratioX;
+      zoom = next;
+      rowH = nextRowH;
+      hdrH = Math.round(HEADER_H * next);
+      root.style.setProperty('--cp-sheet-zoom', String(next));
+      render();
+      scroller.scrollTop = top;
+      scroller.scrollLeft = left;
+      render();
+    });
+
     scroller.addEventListener('scroll', () => {
       if (scroller.clientHeight === 0) return;
       const s = sh();
@@ -2164,7 +2196,7 @@
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key;
       const cur = e.shiftKey ? { r: s.sel.fr, c: s.sel.fc } : { r: s.sel.ar, c: s.sel.ac };
-      const visRows = Math.max(Math.floor((scroller.clientHeight - HEADER_H) / ROW_H) - 1, 1);
+      const visRows = Math.max(Math.floor((scroller.clientHeight - hdrH) / rowH) - 1, 1);
       const handled = () => { e.preventDefault(); };
       const arrows: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
 

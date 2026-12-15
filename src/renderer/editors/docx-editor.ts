@@ -887,6 +887,13 @@
     root.append(banner, toolbar, tableBar, findBar, scroller);
     container.appendChild(root);
 
+    // Pinch / Ctrl+wheel scales the page content only (CSS zoom on the page, the toolbar keeps its size).
+    let pageZoom = 1;
+    CodePadViewZoom.bind(scroller, (factor) => {
+      pageZoom = CodePadViewZoom.clampZoom(pageZoom * factor);
+      page.style.zoom = String(pageZoom);
+    });
+
     // ---- Helpers
     function notifyChange(): void {
       version += 1;

@@ -1608,9 +1608,9 @@
     scrollEl.addEventListener(
       'wheel',
       (e) => {
-        if (e.ctrlKey) {
+        if (CodePadViewZoom.isZoomWheel(e)) {
           e.preventDefault();
-          setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1), 'manual');
+          setZoom(zoom * CodePadViewZoom.wheelFactor(e), 'manual');
         }
       },
       { passive: false },
